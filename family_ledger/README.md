@@ -58,6 +58,8 @@ flowchart LR
 
 ### 🧑 每位使用者 (含管理者)
 
+📷 附截圖的申請步驟：[Google 服務帳戶申請步驟](../README_tech.md)
+
 1. 在 Google Cloud 建立專案，啟用 Google Sheets API。
 2. 建立服務帳號並下載金鑰 (JSON) ，放在**專案資料夾以外**，例如 `C:\family_ledger_key\service_account.json`。金鑰不要交給任何人。
 3. 把下列資料交給管理者：
