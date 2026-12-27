@@ -1,0 +1,14 @@
+# 編輯器個人設定
+.vscode/
+
+# 環境設定和金鑰(任何位置)
+.env
+.env.*
+!.env.example
+secrets/
+*service-account*.json
+*credentials*.json
+
+# Python 快取和紀錄檔
+__pycache__/
+*.log
