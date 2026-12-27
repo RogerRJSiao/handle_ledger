@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>家庭記帳登錄作業平台</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<form id="login" class="login" hidden>
+  <h1>家庭記帳登錄作業平台</h1>
+  <label>帳號<input name="id" autocomplete="username" required></label>
+  <label>密碼<input name="password" type="password" autocomplete="current-password" required></label>
+  <p id="login-error" class="error" role="alert"></p>
+  <button class="primary">登入</button>
+</form>
+
+<div id="main" hidden>
+  <header class="bar">
+    <h1>家庭記帳登錄作業平台</h1>
+    <nav>
+      <button type="button" id="tab-new" aria-pressed="true">新增</button>
+      <button type="button" id="tab-records" aria-pressed="false">查詢/異動</button>
+    </nav>
+    <div class="who">
+      <button type="button" id="who" aria-expanded="false" aria-controls="rights" title="查看權限"></button>
+      <div id="rights" hidden></div>
+    </div>
+    <button type="button" id="logout">登出</button>
+  </header>
+  <p id="mode" class="mode" hidden>目前使用本機模擬資料,尚未連接 Google Sheet。</p>
+  <p id="notice" class="notice" role="status" hidden></p>
+
+  <main>
+    <section id="view-new">
+      <div id="drafts"></div>
+      <h2>單頭</h2>
+      <div id="header-fields" class="fields header"></div>
+      <h2>單身</h2>
+      <div id="lines"></div>
+      <div class="actions">
+        <button type="button" id="add-line">增加一筆</button>
+        <span id="saved" class="muted" role="status"></span>
+        <span class="grow"></span>
+        <span>金額合計 <strong id="total">0</strong> 元</span>
+        <button type="button" id="preview" class="primary">預覽/比對</button>
+      </div>
+    </section>
+
+    <section id="view-records" hidden>
+      <form id="search" class="actions">
+        <input name="q" type="search" placeholder="店名、號碼、品項或說明" aria-label="搜尋">
+        <label class="day">開始日期<input name="start" type="date"></label>
+        <label class="day">結束日期<input name="end" type="date"></label>
+        <button>搜尋</button>
+        <span class="ranges" role="group" aria-label="日期區間快選">
+          <span class="hint">日期區間快選：</span>
+          <button type="button" data-range="30" aria-pressed="false">最近30日</button>
+          <button type="button" data-range="60" aria-pressed="false">最近60日</button>
+          <button type="button" data-range="90" aria-pressed="false">最近90日</button>
+          <span id="months"></span>
+          <button type="button" data-range="0" aria-pressed="true">全部日期</button>
+        </span>
+        <span class="ranges states" role="group" aria-label="資料狀態快選">
+          <span class="hint">資料狀態快選：</span>
+          <button type="button" data-keep="deleted" aria-pressed="true">保留已刪除</button>
+          <button type="button" data-keep="readonly" aria-pressed="true">保留僅查詢</button>
+        </span>
+        <span id="accounts" class="ranges states" role="group" aria-label="帳別快選" hidden></span>
+      </form>
+      <p id="count" class="muted" role="status"></p>
+      <div id="records" class="scroll"></div>
+    </section>
+  </main>
+</div>
+
+<dialog id="edit"><form>
+  <h2>修改一筆資料</h2>
+  <div id="edit-fields">
+    <h3>單頭</h3>
+    <div id="edit-header" class="fields header"></div>
+    <h3>單身</h3>
+    <div id="edit-line" class="line"></div>
+  </div>
+  <label id="whole-option" class="check" hidden><input type="checkbox" id="whole"><span id="whole-label"></span></label>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" class="cancel" data-close>取消</button>
+    <button class="primary">預覽/比對</button></div>
+</form></dialog>
+
+<dialog id="review">
+  <h2 id="review-title"></h2>
+  <div id="review-body"></div>
+  <p id="review-error" class="error" role="alert"></p>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" data-close>返回</button>
+    <button type="button" id="confirm" class="primary"></button></div>
+</dialog>
+
+<dialog id="items">
+  <h2>選擇常用品項</h2>
+  <div id="item-groups"></div>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" class="cancel" data-close>取消</button></div>
+</dialog>
+
+<dialog id="why" aria-labelledby="why-title">
+  <h2 id="why-title">無法異動的三個原因</h2>
+  <dl>
+    <dt>已刪除</dt><dd>這一筆已經刪除,只保留供查看。</dd>
+    <dt>已無法異動</dt><dd>消費日期已超過 45 日,任何人都不能再修改或刪除。</dd>
+    <dt>僅供查詢</dt><dd>你沒有這個帳別的修改或刪除權限,也不是這一筆的申報者或建檔人員。</dd>
+  </dl>
+  <p class="muted">同時符合多項時,只顯示排在前面的一項。</p>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" class="cancel" data-close>關閉</button></div>
+</dialog>
+
+<dialog id="receipt-info" aria-labelledby="receipt-title">
+  <h2 id="receipt-title">號碼的說明</h2>
+  <p id="receipt-note"></p>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" class="cancel" data-close>關閉</button></div>
+</dialog>
+
+<dialog id="store"><form>
+  <h2>店名不在字典中</h2>
+  <p>「<strong id="store-alias"></strong>」要對應到哪個標準店名?確認後會記住,下次自動套用。</p>
+  <label>選擇現有店名,或輸入新的(2–10 個字)
+    <input name="standard" list="store-names" autocomplete="off" required></label>
+  <datalist id="store-names"></datalist>
+  <p id="store-error" class="error" role="alert"></p>
+  <div class="actions"><span class="grow"></span>
+    <button type="button" class="cancel" data-close>取消</button>
+    <button class="primary">記住並重新比對</button></div>
+</form></dialog>
+</body>
+</html>

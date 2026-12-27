@@ -1,0 +1,459 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+let options, draftId = null, saveTimer, idleTimer, saving = Promise.resolve(), dirty = false;
+
+// ---- 連線 ----
+async function api(path, body) {
+  let response;
+  try {
+    response = await fetch("/api/" + path, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Ledger": "1" }, body: JSON.stringify(body),
+    });
+  } catch { throw new Error("連不到系統,請確認程式仍在執行"); }
+  const data = await response.json();
+  if (response.status === 401 && path !== "login") showLogin(data.error);
+  if (!response.ok) throw Object.assign(new Error(data.error), { data, status: response.status });
+  if (options && path !== "session") watchIdle();
+  return data;
+}
+function watchIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => api("session").catch(() => {}), options.idle_seconds * 1000 + 1000);
+}
+function notify(text) { $("notice").textContent = text; $("notice").hidden = !text; }
+
+// ---- 登入 ----
+function showLogin(message = "") {
+  clearTimeout(idleTimer); clearTimeout(saveTimer);
+  document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+  $("main").hidden = true; $("login").hidden = false;
+  topStores = []; $("search").reset(); $("months").replaceChildren(); markRange("0"); keepAllStates(); $("records").replaceChildren(); $("count").textContent = ""; // 下一位登入者的範圍可能不同
+  $("login-error").textContent = message;
+}
+async function start() {
+  try { options = await api("session"); } catch (error) { return showLogin(error.message); }
+  const canRead = options.scopes.read, canAdd = options.scopes.add.length > 0;
+  $("login").hidden = true; $("main").hidden = false;
+  $("who").textContent = `使用者：${options.user}`; $("rights").replaceChildren(rightsTable()); showRights(false);
+  pickedAccounts = []; showAccounts();
+  $("tab-new").hidden = !canAdd; $("tab-records").hidden = !canRead.length;
+  $("mode").hidden = options.backend !== "local";
+  watchIdle(); newDraft(); showTab(canAdd ? "new" : "records");
+  if (canAdd) { loadTopStores(); await listDrafts(); }
+  else if (canRead.length) await loadRecords().catch((e) => notify(e.message));
+  else notify("這個帳號沒有任何帳別的權限,請聯絡管理者");
+}
+
+// ---- 頁首:點名字才展開權限表格 ----
+function rightsTable() {
+  const { read: canRead, add, mod, del } = options.scopes, own = canRead.length > 0;  // 看不到的資料,本人也不能改
+  const mark = (yes) => el("td", { textContent: yes ? "✓" : "–", className: yes ? "yes" : "no", ariaLabel: yes ? "可以" : "不可以" });
+  const row = (name, kind, letters, mine) => el("tr", {}, el("th", { scope: "row" }, el("span", { className: `badge ${kind}`, textContent: name })),
+    ...options.all_accounts.map((a) => mark(letters.includes(a))), mine === null ? el("td") : mark(mine));
+  return el("table", {},
+    el("caption", { textContent: "目前可使用的帳別" }),
+    el("thead", {}, el("tr", {}, ...["功能權限", ...options.all_accounts, "本人的資料"].map((t) => el("th", { scope: "col", textContent: t })))),
+    el("tbody", {}, row("查詢", "read", canRead, null), row("新增", "add", add, null), row("修改", "mod", mod, own), row("刪除", "del", del, own)));
+}
+function showRights(open) { $("rights").hidden = !open; $("who").setAttribute("aria-expanded", open); }
+$("who").onclick = () => showRights($("rights").hidden);
+document.addEventListener("click", (event) => { if (!event.target.closest(".who")) showRights(false); });
+document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !$("rights").hidden) { showRights(false); $("who").focus(); } });
+
+$("login").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  try {
+    await api("login", { id: form.id.value ?? "", password: form.password.value });
+    form.reset(); $("login-error").textContent = ""; notify("");
+    await start();
+  } catch (error) { $("login-error").textContent = error.message; }
+};
+$("logout").onclick = async () => {
+  try { await flush(); await api("logout", {}); showLogin("已登出"); } catch (error) { notify(error.message); }
+};
+
+// ---- 表單 ----
+function control(name, label, value, choices, extra = {}) {
+  const input = choices
+    ? el("select", { name }, ...choices.map((c) => el("option", { value: c, textContent: c || "請選擇" })))
+    : el("input", { name, autocomplete: "off", ...extra });
+  input.value = value ?? "";
+  return el("label", {}, label, input);
+}
+let topStores = [];
+function storeButtons() {
+  if (!topStores.length) return [];
+  return [el("span", { textContent: "常用店名：" }), ...topStores.map((name) => {
+    const pick = el("button", { type: "button", textContent: name });
+    pick.onclick = () => {
+      const input = pick.closest(".fields").querySelector("[name=store]");
+      input.value = name; input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    return pick;
+  })];
+}
+async function loadTopStores() { // 只是輔助,讀不到時不影響輸入
+  try { topStores = (await api("stores/top")).names; } catch { return; }
+  document.querySelectorAll(".quick.stores").forEach((box) => box.replaceChildren(...storeButtons()));
+}
+let itemInput = null;
+function itemPicker(input) {
+  if (!options.common_items) return el("div", { className: "quick items" });
+  const open = el("button", { type: "button", textContent: "選擇品項…" });
+  open.onclick = () => {
+    itemInput = input;
+    $("item-groups").replaceChildren(...Object.entries(options.common_items).map(([account, names]) =>
+      el("section", {}, el("h3", { textContent: options.all_accounts.includes(account) ? `帳別 ${account}` : account }), el("div", { className: "picks" }, ...names.map((name) => {
+        const pick = el("button", { type: "button", textContent: name });
+        pick.onclick = () => pickItem(name, account);
+        return pick;
+      })))));
+    $("items").showModal();
+  };
+  return el("div", { className: "quick items" }, el("span", { textContent: "常用品項：" }), open);
+}
+function pickItem(name, account) { // 填入後仍可編輯;有 <…> 時先選取那一段,直接打字就會取代
+  $("items").close();
+  const select = itemInput.closest(".line,.fields").querySelector("[name=account]");
+  if ([...select.options].some((o) => o.value === account)) select.value = account; // 不分帳別,或沒有該帳別的權限時維持原值
+  itemInput.value = name; itemInput.dispatchEvent(new Event("input", { bubbles: true }));
+  itemInput.focus();
+  const from = name.indexOf("<");
+  itemInput.setSelectionRange(from < 0 ? name.length : from, name.length);
+}
+// 店名、單據末四碼、消費日期、品項或說明合起來判斷是否重複登錄(規則在 validate_fields.py 的 KEY_FIELDS)
+const KEY_NOTE = "(重複比對欄位)";
+const KEY_RULE = "重複比對欄位：店名、號碼、消費日期、品項都相同時，視為重複登錄。";
+// 同一段文字用在兩處:單據末四碼的滑鼠提示、查詢列表「號碼」旁的「?」
+const RECEIPT_NOTE = "若登打新單據時，有輸入單據四碼，自動加上 Y 字首，未輸入留白者，自動加上 N 字首區別。" + KEY_NOTE;
+$("receipt-note").textContent = RECEIPT_NOTE;
+function keyField(label, text, above = false) { // 欄位名稱旁加「比對」標籤,滑鼠移過去顯示說明
+  label.firstChild.replaceWith(el("span", {}, label.firstChild.textContent, el("small", { className: "key", textContent: "比對" })));
+  label.dataset.tip = text; label.classList.toggle("tip-above", above); label.lastElementChild.setAttribute("aria-description", text);
+  return label;
+}
+// 單據末四碼留白時,在輸入框內顯示系統會產生的號碼(規則同 validate_fields.py 的 check_header),跟著消費日期更新
+function receiptControls(v) {
+  const receipt = control("receipt", "單據末四碼 (可留空)", v.receipt, null, { maxLength: 4 });
+  const day = control("date", "消費日期", v.date, null, { type: "date" });
+  const input = day.querySelector("input");
+  const show = () => { receipt.querySelector("input").placeholder = "未填時為 " + (input.value ? "N" + input.value.slice(5).replace("-", "") : "N + 月日"); };
+  input.addEventListener("input", show); show();
+  return [keyField(receipt, RECEIPT_NOTE), keyField(day, KEY_RULE, true)];
+}
+const headerControls = (v) => [
+  keyField(control("store", "店名", v.store, null, { maxLength: 50 }), "最少 2 碼、最多 10 碼。" + KEY_NOTE, true), // 放在上方,才不會蓋住常用店名按鈕
+  el("div", { className: "quick stores" }, ...storeButtons()),
+  ...receiptControls(v),
+  control("claimant", "申報者", v.claimant, ["", ...options.claimants]),
+];
+const lineControls = (v, accounts) => {
+  const item = control("item", "品項或說明", v.item, null, { maxLength: 100 });
+  item.className = "item"; keyField(item, KEY_RULE, true);
+  const number = { inputMode: "numeric" };
+  return [item, itemPicker(item.querySelector("input")), control("qty", "數量", v.qty ?? "1", null, number),
+    control("unit", "計價單位", v.unit || "件", options.units),
+    control("discount", "折價", v.discount ?? "0", null, number),
+    control("amount", "金額 (折價後)", v.amount, null, number),
+    control("account", "帳別", v.account, ["", ...accounts])];
+};
+const read = (root) => Object.fromEntries([...root.querySelectorAll("input,select")].map((i) => [i.name, i.value]));
+
+function addLine(value = {}) {
+  const remove = el("button", { type: "button", className: "remove", textContent: "移除" });
+  const line = el("div", { className: "line" }, el("span", { className: "no" }), ...lineControls(value, options.scopes.add), remove);
+  remove.onclick = () => { line.remove(); if (!$("lines").children.length) addLine(); renumber(); changed(); };
+  $("lines").append(line); renumber();
+  return line;
+}
+function renumber() {
+  [...$("lines").children].forEach((line, i) => { line.querySelector(".no").textContent = i + 1; });
+  const amounts = [...document.querySelectorAll('#lines [name="amount"]')].map((i) => Number(i.value.replace(/,/g, "")) || 0);
+  $("total").textContent = amounts.reduce((a, b) => a + b, 0).toLocaleString();
+}
+function fillDraft(draft) {
+  draftId = draft.id ?? null; dirty = false; clearTimeout(saveTimer);
+  $("header-fields").replaceChildren(...headerControls(draft.header));
+  $("lines").replaceChildren();
+  (draft.lines.length ? draft.lines : [{}]).forEach(addLine);
+  $("saved").textContent = "";
+}
+function dayText(daysAgo = 0) {
+  const d = new Date(), pad = (n) => String(n).padStart(2, "0");
+  d.setDate(d.getDate() - daysAgo);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function newDraft() { fillDraft({ header: { date: dayText() }, lines: [] }); }
+
+// ---- 草稿自動儲存 ----
+function changed() {
+  dirty = true; $("saved").textContent = "尚未儲存";
+  clearTimeout(saveTimer); saveTimer = setTimeout(() => flush().catch((e) => { $("saved").textContent = e.message; }), 1000);
+}
+function flush() { // 依序儲存,避免同一張單產生兩份草稿
+  clearTimeout(saveTimer);
+  saving = saving.catch(() => {}).then(async () => {
+    if (!dirty) return;
+    dirty = false;
+    try {
+      const body = { id: draftId, header: read($("header-fields")), lines: [...$("lines").children].map(read) };
+      draftId = (await api("drafts", body)).id;
+      if (!dirty) $("saved").textContent = "草稿已儲存";
+    } catch (error) { dirty = true; throw error; }
+  });
+  return saving;
+}
+$("view-new").addEventListener("input", () => { renumber(); changed(); });
+$("add-line").onclick = () => { addLine().querySelector("input").focus(); changed(); };
+
+async function listDrafts() {
+  const { drafts } = await api("drafts");
+  $("drafts").replaceChildren(...drafts.filter((d) => d.id !== draftId).map((draft) => {
+    const open = el("button", { type: "button", textContent: "繼續編輯" });
+    const drop = el("button", { type: "button", textContent: "捨棄" });
+    open.onclick = async () => { try { await flush(); fillDraft(draft); await listDrafts(); } catch (e) { notify(e.message); } };
+    drop.onclick = async () => {
+      if (!confirm("確定捨棄這份草稿?捨棄後無法復原。")) return;
+      try { await api(`drafts/${draft.id}/discard`, {}); await listDrafts(); } catch (e) { notify(e.message); }
+    };
+    const name = `${draft.header.store || "未填店名"},${draft.lines.length} 筆,${draft.saved_at} 儲存`;
+    return el("div", { className: "draft" }, el("span", { textContent: "未完成草稿:" + name }), el("span", { className: "grow" }), open, drop);
+  }));
+}
+
+// ---- 唯讀預覽 ----
+let commit = null;
+function table(columns, rows) {
+  return el("table", {}, el("thead", {}, el("tr", {}, ...columns.map((c) => el("th", { textContent: c.label, className: c.cls ?? "" }, ...(c.extra ? [c.extra] : []))))),
+    el("tbody", {}, ...rows));
+}
+const cell = (value, cls = "") => el("td", { textContent: value ?? "", className: cls });
+function review({ title, body, ok, error, button, action, style = "primary" }) { // style:確認按鈕的樣式,修改用 mod(橘)、刪除用 danger(紅)
+  $("review-title").textContent = title; $("review-body").replaceChildren(...body);
+  $("review-error").textContent = error; $("confirm").textContent = button; $("confirm").className = style;
+  $("confirm").disabled = !ok; commit = action;
+  if (!$("review").open) $("review").showModal();
+}
+$("confirm").onclick = async () => {
+  $("confirm").disabled = true;
+  try {
+    const { message } = await commit();
+    $("review").close(); $("edit").close(); notify(message); window.scrollTo(0, 0);
+  } catch (error) {
+    if (error.data?.preview) error.retry?.(error.data.preview);
+    $("review-error").textContent = error.message;
+    $("confirm").disabled = error.status < 500; // 只有連線或系統錯誤才允許直接重試
+  }
+};
+const LABELS = { 申報號碼: "號碼", 申報帳別: "帳別", 日期: "消費日期", 建檔人員: "建檔記錄", 異動人員: "異動記錄" }; // 只改網頁顯示,Google Sheet 的欄位名稱不變
+const labelOf = (field) => LABELS[field] ?? field;
+const LINE_COLUMNS = ["品項或說明", "數量", "計價單位", "折價", "金額", "申報帳別"];
+const NUMERIC = ["數量", "折價", "金額"];
+
+function showDraftReview(preview) {
+  const first = preview.rows[0]?.row ?? {};
+  const summary = el("p", { textContent: ["店名", "申報號碼", "日期", "申報者"].map((f) => `${labelOf(f)}:${first[f] || "未填"}`).join("  ") });
+  const columns = [{ label: "筆" }, ...LINE_COLUMNS.map((c) => ({ label: labelOf(c), cls: NUMERIC.includes(c) ? "num" : "" })), { label: "比對結果" }];
+  const rows = preview.rows.map(({ row, errors }) => el("tr", { className: errors.length ? "bad" : "" }, cell(row["項次"]),
+    ...LINE_COLUMNS.map((c) => cell(row[c], NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "")),
+    cell(errors.join("\n") || (preview.header_errors.length ? "待單頭修正後比對" : "通過"), "wrap")));
+  review({
+    title: "寫入前預覽", ok: preview.ok, button: `確定，寫入 ${preview.rows.length} 筆`,
+    body: [summary, ...(preview.notice ? [el("p", { className: "draft", textContent: preview.notice })] : []), el("div", { className: "scroll" }, table(columns, rows))],
+    error: preview.ok ? "" : [...preview.header_errors, "比對未通過,整張單都不會寫入。請返回修改。"].join("\n"),
+    action: async () => {
+      try {
+        const result = await api(`drafts/${draftId}/commit`, { token: preview.token });
+        newDraft(); loadTopStores(); await listDrafts().catch(() => {});
+        return result;
+      } catch (error) { throw Object.assign(error, { retry: showDraftReview }); }
+    },
+  });
+}
+async function previewDraft() {
+  dirty = true;
+  await flush();
+  const preview = await api(`drafts/${draftId}/preview`, {});
+  if (preview.unknown_store) return askStore(preview.unknown_store, previewDraft);
+  showDraftReview(preview);
+}
+$("preview").onclick = async () => {
+  notify(""); $("preview").disabled = true;
+  try { await previewDraft(); } catch (error) { notify(error.message); } finally { $("preview").disabled = false; }
+};
+
+// ---- 店名字典 ----
+let afterStore = null;
+async function askStore(alias, next) {
+  const { names } = await api("stores");
+  $("store-alias").textContent = alias; $("store-error").textContent = "";
+  $("store-names").replaceChildren(...names.map((value) => el("option", { value })));
+  const input = $("store").querySelector("input");
+  input.value = [...alias].length >= 2 && [...alias].length <= 10 ? alias : "";
+  afterStore = next; $("store").showModal();
+}
+$("store").querySelector("form").onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    await api("stores", { alias: $("store-alias").textContent, standard: event.target.standard.value });
+    $("store").close(); await afterStore();
+  } catch (error) { $("store-error").textContent = error.message; if (!$("store").open) notify(error.message); }
+};
+
+// ---- 查詢、修改、刪除 ----
+let searches = 0;
+async function loadRecords() {
+  const turn = ++searches, { q, start, end } = $("search");
+  const all = activeRange === "0"; // 全部日期時不設限,欄位只顯示資料的起訖
+  const { total, deleted, rows, latest_month = "", first_date = "", last_date = "" } = await api("records?" +
+    new URLSearchParams({ q: q.value, start: all ? "" : start.value, end: all ? "" : end.value, hide: hiddenStates().join(","), accounts: pickedAccounts.join(",") }));
+  if (turn !== searches) return; // 已經有更新的查詢,不要用舊結果蓋掉
+  if (all && activeRange === "0") { start.value = first_date; end.value = last_date; }
+  showMonths(latest_month);
+  const count = (total ? "依【消費日期】由新到舊排列，" : "") + `共 ${total} 筆` + (deleted ? ` (含已刪除 ${deleted} 筆)` : "");
+  $("count").textContent = total > rows.length ? `${count},只顯示最新 ${rows.length} 筆,請用搜尋縮小範圍` : count;
+  // 人員欄位在同一格內附上時戳:第一行人員,第二行時戳
+  const strong = ["日期", "店名", "申報號碼", "品項或說明", "金額"];
+  const isPerson = (c) => c === "建檔人員" || c === "異動人員";
+  const personCell = (who, when, none) => (who || when
+    ? el("td", { className: "person log" }, el("b", { textContent: who }), el("small", { textContent: when })) : cell(none, "untouched log"));
+  const fields = ["日期", "店名", "申報號碼", "申報者", ...LINE_COLUMNS, "建檔人員", "異動人員"];
+  const helpBadge = (title, dialog) => {
+    const button = el("button", { type: "button", className: "why", textContent: "?", title, ariaLabel: title });
+    button.setAttribute("aria-label", title); button.onclick = () => $(dialog).showModal();
+    return button;
+  };
+  const columns = [{ label: "是否異動", cls: "log", extra: helpBadge("無法異動的原因", "why") },
+    ...fields.map((c) => ({ label: labelOf(c), extra: c === "申報號碼" ? helpBadge("號碼的說明", "receipt-info") : null, cls: NUMERIC.includes(c) ? "num" : isPerson(c) ? "log" : "" }))];
+  $("records").replaceChildren(rows.length ? table(columns, rows.map((row) => {
+    const edit = el("button", { type: "button", className: "mod", textContent: "修改" });
+    const drop = el("button", { type: "button", className: "del", textContent: "刪除" });
+    edit.onclick = () => openEdit(row);
+    drop.onclick = () => previewChange(row, "delete", {}).catch((e) => notify(e.message));
+    return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...fields.map((c) => isPerson(c) ? personCell(row[c], row[c.replace("人員", "時戳")], c === "異動人員" ? "(無刪修紀錄)" : "") : cell(row[c],
+      (NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "") + (strong.includes(c) ? " strong" : ""))));
+  })) : el("p", { className: "muted", textContent: "沒有符合的資料" }));
+}
+let activeRange = "0"; // "30" 是最近 30 日、"202612" 是年月、"0" 是全部、null 是手動輸入的日期
+function markRange(range) {
+  activeRange = range;
+  document.querySelectorAll("[data-range]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === range)));
+}
+function applyRange(range, from, to) {
+  $("search").start.value = from; $("search").end.value = to;
+  markRange(range); notify("");
+  loadRecords().catch((e) => notify(e.message));
+}
+document.querySelectorAll("[data-range]").forEach((button) => {
+  const days = Number(button.dataset.range);
+  button.onclick = () => applyRange(button.dataset.range, days ? dayText(days - 1) : "", days ? dayText() : ""); // 含今天共 N 天
+});
+// 資料狀態:兩個按鈕各自開關,預設都保留
+const keepButtons = [...document.querySelectorAll("[data-keep]")];
+const hiddenStates = () => keepButtons.filter((b) => b.getAttribute("aria-pressed") === "false").map((b) => b.dataset.keep);
+const keepAllStates = () => keepButtons.forEach((b) => b.setAttribute("aria-pressed", "true"));
+keepButtons.forEach((button) => {
+  button.onclick = () => {
+    button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") === "false"));
+    notify(""); loadRecords().catch((e) => notify(e.message));
+  };
+});
+// 申報帳別:可以複選,一個都沒選就是全部
+let pickedAccounts = [];
+function showAccounts() {
+  const button = (name, on, pick) => {
+    const b = el("button", { type: "button", textContent: name });
+    b.setAttribute("aria-pressed", String(on));
+    b.onclick = () => {
+      pickedAccounts = pick; showAccounts(); notify("");
+      [...$("accounts").querySelectorAll("button")].find((x) => x.textContent === name).focus();
+      loadRecords().catch((e) => notify(e.message));
+    };
+    return b;
+  };
+  const canRead = options.scopes.read;
+  $("accounts").hidden = canRead.length < 2; // 只有一個帳別時不需要篩選
+  $("accounts").replaceChildren(el("span", { className: "hint", textContent: "帳別快選：" }), button("全部", !pickedAccounts.length, []),
+    ...canRead.map((a) => button(a, pickedAccounts.includes(a),
+      pickedAccounts.includes(a) ? pickedAccounts.filter((x) => x !== a) : [...pickedAccounts, a])));
+}
+function showMonths(latest) { // latest 例如 2026-12:列出這個月和前兩個月
+  const [year, month] = latest.split("-").map(Number), pad = (n) => String(n).padStart(2, "0");
+  $("months").replaceChildren(...(latest ? [0, 1, 2] : []).map((back) => {
+    const first = new Date(year, month - 1 - back, 1), last = new Date(year, month - back, 0);
+    const prefix = `${first.getFullYear()}-${pad(first.getMonth() + 1)}`, name = prefix.replace("-", "");
+    const button = el("button", { type: "button", textContent: name });
+    button.dataset.range = name;
+    button.onclick = () => applyRange(name, `${prefix}-01`, `${prefix}-${pad(last.getDate())}`);
+    return button;
+  }));
+  markRange(activeRange);
+}
+for (const name of ["start", "end"]) $("search")[name].addEventListener("input", () => markRange($("search").start.value || $("search").end.value ? null : "0"));
+$("search").onsubmit = (event) => { event.preventDefault(); notify(""); loadRecords().catch((e) => notify(e.message)); };
+
+let editing = null;
+function openEdit(row) {
+  editing = row;
+  const number = row["申報號碼"];
+  $("edit-header").replaceChildren(
+    ...headerControls({ store: row["店名"], receipt: number.startsWith("Y") ? number.slice(1) : "", date: row["日期"], claimant: row["申報者"] }));
+  $("edit-line").replaceChildren(
+    ...lineControls({ item: row["品項或說明"], qty: row["數量"], unit: row["計價單位"], discount: row["折價"], amount: row["金額"], account: row["申報帳別"] },
+      options.all_accounts.filter((a) => a === row["申報帳別"] || options.scopes.add.includes(a))));
+  $("whole").checked = false; $("whole-option").hidden = !row.siblings;
+  $("whole-label").textContent = `店名、單據、日期、申報者同時套用到同一張單的其他 ${row.siblings} 筆`;
+  $("edit").showModal();
+}
+$("edit").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  previewChange(editing, "update", read($("edit-fields")), $("whole").checked).catch((e) => { $("edit").close(); notify(e.message); });
+};
+async function previewChange(row, action, fields, whole = false) {
+  notify("");
+  const path = `records/${row.record_id}/`, body = { action, fields, version: row.version, whole };
+  const show = (preview) => {
+    const rows = preview.fields.map((f) => el("tr", { className: f.changed ? "changed" : "" }, cell(labelOf(f.name)), cell(f.old, "wrap"), cell(f.new, "wrap")));
+    const others = preview.others.flatMap((o) => o.fields.map((f) => el("tr", { className: "changed" },
+      cell(o.number), cell(o.item, "wrap"), cell(labelOf(f.name)), cell(f.old), cell(f.new))));
+    review({
+      style: action === "delete" ? "danger" : "mod", title: action === "delete" ? "刪除前預覽" : "修改前預覽", ok: preview.ok, button: action === "delete" ? "確定，刪除這一筆" : preview.others.length ? `確定，修改 ${preview.count} 筆` : "確定，修改這一筆",
+      body: [...preview.notice.split("\n").filter(Boolean).map((textContent) => el("p", { className: "draft", textContent })),
+        el("div", { className: "scroll" }, table([{ label: "欄位" }, { label: "目前" }, { label: "變更後" }], rows)),
+        ...(others.length ? [el("h2", { textContent: `同一張單的其他 ${preview.others.length} 筆也會修改` }),
+          el("div", { className: "scroll" }, table(["項次", "品項或說明", "欄位", "目前", "變更後"].map((label) => ({ label })), others))] : [])],
+      error: preview.errors.join("\n"),
+      action: async () => {
+        try {
+          const result = await api(path + "commit", { ...body, token: preview.token });
+          await loadRecords().catch(() => {});
+          return result;
+        } catch (error) { throw Object.assign(error, { retry: show }); }
+      },
+    });
+  };
+  const preview = await api(path + "preview", body);
+  if (preview.unknown_store) return askStore(preview.unknown_store, () => previewChange(row, action, fields, whole));
+  show(preview);
+}
+
+// ---- 分頁與對話框 ----
+function showTab(name) {
+  for (const tab of ["new", "records"]) {
+    $("view-" + tab).hidden = tab !== name; $("tab-" + tab).setAttribute("aria-pressed", String(tab === name));
+  }
+}
+$("tab-new").onclick = () => { showTab("new"); };
+$("tab-records").onclick = async () => {
+  notify(""); showTab("records");
+  try { await flush(); await loadRecords(); } catch (error) { notify(error.message); }
+};
+document.querySelectorAll("[data-close]").forEach((b) => { b.onclick = () => b.closest("dialog").close(); });
+
+start();
