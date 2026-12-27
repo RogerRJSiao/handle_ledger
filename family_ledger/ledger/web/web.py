@@ -87,6 +87,8 @@ def make_app(cfg, auth, ledger):
         elif method == "POST":
             if parts == ["drafts"]:
                 return ledger.save_draft(user, body)
+            if parts == ["speech"]:
+                return {"entries": ledger.parse_speech(user, text("part"), text("text"))}
             if parts == ["stores"]:
                 return {"standard": ledger.add_alias(user, text("alias"), text("standard"))}
             if len(parts) == 3 and parts[0] == "drafts":

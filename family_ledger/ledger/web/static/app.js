@@ -30,7 +30,7 @@ function notify(text) { $("notice").textContent = text; $("notice").hidden = !te
 
 // ---- 登入 ----
 function showLogin(message = "") {
-  clearTimeout(idleTimer); clearTimeout(saveTimer);
+  clearTimeout(idleTimer); clearTimeout(saveTimer); stopVoice();
   document.querySelectorAll("dialog[open]").forEach((d) => d.close());
   $("main").hidden = true; $("login").hidden = false;
   topStores = []; $("search").reset(); $("months").replaceChildren(); markRange("0"); keepAllStates(); $("records").replaceChildren(); $("count").textContent = ""; // 下一位登入者的範圍可能不同
@@ -183,7 +183,7 @@ function fillDraft(draft) {
   $("header-fields").replaceChildren(...headerControls(draft.header));
   $("lines").replaceChildren();
   (draft.lines.length ? draft.lines : [{}]).forEach(addLine);
-  $("saved").textContent = "";
+  $("saved").textContent = ""; resetVoice();
 }
 function dayText(daysAgo = 0) {
   const d = new Date(), pad = (n) => String(n).padStart(2, "0");
@@ -210,7 +210,10 @@ function flush() { // 依序儲存,避免同一張單產生兩份草稿
   });
   return saving;
 }
-$("view-new").addEventListener("input", () => { renumber(); changed(); });
+$("view-new").addEventListener("input", (event) => {
+  if (event.isTrusted) event.target.classList.remove("voiced"); // 自己改過的欄位不用再提醒核對
+  renumber(); changed();
+});
 $("add-line").onclick = () => { addLine().querySelector("input").focus(); changed(); };
 
 async function listDrafts() {
@@ -226,6 +229,107 @@ async function listDrafts() {
     const name = `${draft.header.store || "未填店名"},${draft.lines.length} 筆,${draft.saved_at} 儲存`;
     return el("div", { className: "draft" }, el("span", { textContent: "未完成草稿:" + name }), el("span", { className: "grow" }), open, drop);
   }));
+}
+
+// ---- 語音輸入 ----
+// 瀏覽器把聲音轉成文字,伺服器(parse_speech.py)拆成欄位,這裡只負責填入;沒聽到的欄位維持原值
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const VOICE = { header: $("voice-header"), lines: $("voice-lines") };
+const VOICE_TEXT = { header: VOICE.header.textContent, lines: VOICE.lines.textContent };
+const VOICE_ERRORS = { "not-allowed": "瀏覽器沒有麥克風權限，請在網址列左邊的網站設定允許麥克風", "audio-capture": "找不到麥克風",
+  "no-speech": "沒有聽到聲音，請再試一次", network: "連不到瀏覽器的語音服務，請確認網路" };
+const SPOKEN = { store: "店名", receipt: "單據末四碼", date: "消費日期", claimant: "申報者",
+  item: "品項", qty: "數量", unit: "計價單位", discount: "折價", amount: "金額", account: "帳別" };
+const NEEDED = { header: ["store", "date", "claimant"], lines: ["item", "amount", "account"] };
+const PHONE = /Android|iPhone|iPad/.test(navigator.userAgent); // 手機的連續辨識會重複傳回前面的內容
+function joinSpoken(results) {
+  const parts = [];
+  for (const text of [...results].map((r) => r[0].transcript.trim())) {
+    if (PHONE && parts.length && text.startsWith(parts.at(-1))) parts.pop();
+    parts.push(text);
+  }
+  return parts.join(" ");
+}
+let listening = null, formTurn = 0, voicedLine = null; // formTurn:換了一張單後,上一張單的語音結果就不能再填入
+function heard(part, ...rows) {
+  $("heard-" + part).replaceChildren(...rows.filter(Boolean).map(([text, cls = ""]) => el("p", { textContent: text, className: cls })));
+  $("heard-" + part).hidden = !rows.length;
+}
+function voiceBusy(part) { // 聆聽和拆欄位期間,不能開始另一段語音或預覽
+  for (const name in VOICE) {
+    VOICE[name].disabled = !!part && name !== part; VOICE[name].classList.toggle("listening", name === part);
+    VOICE[name].textContent = name === part ? "● 聆聽中，說完請點一下" : VOICE_TEXT[name];
+  }
+  $("preview").disabled = !!part;
+}
+function stopVoice() { // 放棄這一段,不填入
+  if (!listening) return;
+  const recognition = listening; listening = null;
+  recognition.abort(); voiceBusy(null);
+}
+function resetVoice() { stopVoice(); formTurn++; voicedLine = null; heard("header"); heard("lines"); }
+function startVoice(part) {
+  if (listening) return listening.stop(); // 說完了
+  const recognition = listening = new Recognition(), turn = formTurn;
+  let spoken = "", problem = "", timer;
+  Object.assign(recognition, { lang: "zh-TW", continuous: !PHONE, interimResults: true });
+  recognition.onresult = (event) => {
+    spoken = joinSpoken(event.results);
+    if (listening === recognition) heard(part, [`聽到：「${spoken}」`]);
+    clearTimeout(timer); timer = setTimeout(() => recognition.stop(), 3000); // 停頓 3 秒視為說完
+  };
+  recognition.onerror = (event) => { problem = VOICE_ERRORS[event.error] ?? `語音辨識沒有成功 (${event.error})`; };
+  recognition.onend = async () => {
+    clearTimeout(timer);
+    if (listening !== recognition) return;
+    listening = null; VOICE[part].disabled = true; VOICE[part].textContent = "處理中…";
+    try {
+      if (!spoken.trim()) return heard(part, [problem || VOICE_ERRORS["no-speech"], "lack"]);
+      const { entries } = await api("speech", { part, text: spoken });
+      if (turn === formTurn) fillSpoken(part, spoken, entries);
+    } catch (error) {
+      if (turn === formTurn) heard(part, [`聽到：「${spoken}」`], [error.message, "lack"]);
+    } finally { voiceBusy(null); }
+  };
+  voiceBusy(part); heard(part, ["請開始說話…"]);
+  try { recognition.start(); } catch (error) { stopVoice(); heard(part, [`語音辨識沒有成功 (${error.name})`, "lack"]); }
+}
+function fillFields(root, fields) { // 回傳 [已填入的說明, 沒辦法填入的說明]
+  const done = [], failed = [];
+  for (const name of Object.keys(SPOKEN).filter((n) => n in fields)) {
+    const input = root.querySelector(`[name=${name}]`), value = fields[name];
+    if (input.options && ![...input.options].some((o) => o.value === value)) { failed.push(`沒有${SPOKEN[name]} ${value} 的新增權限`); continue; }
+    input.value = value; input.classList.add("voiced"); input.dispatchEvent(new Event("input", { bubbles: true }));
+    done.push(`${SPOKEN[name]} ${value || "(留白)"}`);
+  }
+  return [done, failed];
+}
+function lineFor(fields, single) { // 只補說金額、帳別等時,填到剛才那一筆;有品項時用空白的那一筆,沒有就增加一筆
+  const lines = [...$("lines").children];
+  if (single && !fields.item) return voicedLine?.isConnected ? voicedLine : lines.at(-1);
+  return lines.find((line) => !read(line).item && !read(line).amount) ?? addLine();
+}
+function fillSpoken(part, spoken, entries) {
+  const rows = [[`聽到：「${spoken}」`]];
+  document.querySelectorAll((part === "header" ? "#header-fields" : "#lines") + " .voiced").forEach((i) => i.classList.remove("voiced"));
+  for (const { fields, notes, unused = [] } of entries) {
+    const root = part === "header" ? $("header-fields") : lineFor(fields, entries.length === 1);
+    if (part === "lines") voicedLine = root;
+    const [done, failed] = fillFields(root, fields), now = read(root);
+    const lack = NEEDED[part].filter((name) => !now[name].trim()).map((name) => SPOKEN[name]);
+    const title = part === "lines" ? `第 ${root.querySelector(".no").textContent} 筆` : "";
+    if (done.length) rows.push([`${title}已填入：${done.join("、")}`, "good"]);
+    const problems = [...failed, ...notes, ...(unused.length ? [`沒有用到「${unused.join("、")}」`] : [])];
+    if (problems.length) rows.push([title + (title && "：") + problems.join("；")]);
+    if (lack.length) rows.push([`${title}還缺：${lack.join("、")} (可以再按一次語音，只說這幾項)`, "lack"]);
+  }
+  if (!entries.length) rows.push(["聽不出可以填入的欄位，請再說一次", "lack"]);
+  heard(part, ...rows);
+}
+for (const part in VOICE) {
+  VOICE[part].title = "聲音由瀏覽器送到 Google (Chrome) 或 Microsoft (Edge) 轉成文字";
+  VOICE[part].onclick = () => startVoice(part);
+  if (!Recognition) { VOICE[part].disabled = true; VOICE[part].title = VOICE[part].textContent = "這個瀏覽器不支援語音，請改用 Chrome 或 Edge"; }
 }
 
 // ---- 唯讀預覽 ----
@@ -452,7 +556,7 @@ function showTab(name) {
 }
 $("tab-new").onclick = () => { showTab("new"); };
 $("tab-records").onclick = async () => {
-  notify(""); showTab("records");
+  stopVoice(); notify(""); showTab("records");
   try { await flush(); await loadRecords(); } catch (error) { notify(error.message); }
 };
 document.querySelectorAll("[data-close]").forEach((b) => { b.onclick = () => b.closest("dialog").close(); });

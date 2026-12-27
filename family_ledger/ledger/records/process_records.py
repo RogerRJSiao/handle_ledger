@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from ..rules.parse_speech import parse_header, parse_lines
 from ..rules.validate_fields import (ACCOUNTS, CHANGE_DAYS, COLUMNS, HEADER_FIELDS, LINE_FIELDS, PINNED_STORES, SEARCH_FIELDS, check_header, check_line, clean, compact,
                                      key_of, store_name_error, valid_date)
 from ..storage.access_sheets import write_json
@@ -160,6 +161,22 @@ class Ledger:
             if not current:
                 self.store.append_alias([[alias, standard, user.id, now()]])
         return standard
+
+    # ---- 語音 ----
+    def parse_speech(self, user, part, spoken):
+        """只拆成欄位給網頁填入,不存檔。"""
+        if not user.add:
+            raise AppError(403, "你沒有新增資料的權限")
+        if part not in ("header", "lines") or not clean(spoken) or len(spoken) > 1000:
+            raise AppError(400, "語音內容不正確")
+        if part == "lines":
+            return parse_lines(spoken)
+        try:
+            with self.lock:
+                dictionary = self._dictionary()
+        except Exception:  # 讀不到字典時照聽到的店名填入,預覽時會再比對
+            dictionary = {compact(name): name for name in PINNED_STORES}
+        return [parse_header(spoken, dictionary, date.fromisoformat(now()[:10]))]
 
     # ---- 新增 ----
     def _check_draft(self, user, draft, records):

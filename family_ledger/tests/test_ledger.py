@@ -5,11 +5,13 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
 from ledger.users.auth import MAX_PUBLIC_FAILURES, Auth
 from ledger.config import Config, load_config
+from ledger.rules.parse_speech import CLAIMANT_SPOKEN, number, parse_header, parse_lines
 from ledger.rules.validate_fields import ACCOUNTS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
 from ledger.storage.access_sheets import LOG,MAIN, GoogleStore, LocalStore, StoreError
@@ -833,6 +835,75 @@ class AuthTest(unittest.TestCase):
         self.assertIsNone(self.auth.login("tester", "correct-horse"))
 
 
+class SpeechTest(unittest.TestCase):
+    def header(self, spoken):
+        return parse_header(spoken, {**STORES, "全聯": "全聯", "costco": "好市多"}, date(2026, 12, 27))
+
+    def fields(self, spoken):
+        return self.header(spoken)["fields"]
+
+    def line(self, spoken):
+        entries = parse_lines(spoken)
+        self.assertEqual(len(entries), 1)
+        return entries[0]["fields"]
+
+    def test_numbers(self):
+        for text, value in {"150": 150, "1,200": 1200, "一百五十": 150, "一百五": 150, "一百零五": 105, "兩千三": 2300, "十": 10,
+                            "三萬五": 35000, "十萬": 100000, "一萬零五十": 10050, "1千2": 1200, "二五〇": 250, "12.5": None}.items():
+            self.assertEqual(number(text), value, text)
+
+    def test_header_any_order(self):
+        want = {"store": "全聯", "receipt": "1234", "date": "2026-12-26", "claimant": "brown"}
+        for spoken in ("全聯，昨天，末四碼 1234，申報者 brown", "布朗 十二月二十六號 全 聯 發票號碼一二三四", "全聯末四碼123412月26日Brown",
+                       "申報人是布朗 單據末四碼是 1 2 3 4 2026/12/26 店名是全聯"):
+            self.assertEqual(self.header(spoken), {"fields": want, "notes": [], "unused": []}, spoken)
+
+    def test_header_dates(self):
+        for spoken, day in {"今天": "2026-12-27", "大前天": "2026-12-24", "12月31日": "2025-12-31", "民國115年3月5日": "2026-03-05",
+                            "去年12月1日": "2025-12-01", "十月十日": "2026-10-10", "2/3": "2026-02-03"}.items():
+            self.assertEqual(self.fields(spoken), {"date": day}, spoken)
+        self.assertEqual(self.header("2月30日")["notes"], ["沒有 2 月 30 日這一天"])
+
+    def test_header_stores(self):
+        self.assertEqual(self.fields("7-11 前天 0372"), {"store": "小七", "date": "2026-12-25", "receipt": "0372"})
+        self.assertEqual(self.fields("在阿明小吃買的"), {"store": "阿明小吃"})  # 字典裡沒有的店名照填,預覽時再對應
+        self.assertEqual(self.header("全聯福利中心今天")["unused"], ["福利中心"])
+
+    def test_header_unclear_parts_are_not_filled(self):
+        self.assertEqual(self.fields("沒有發票"), {"receipt": ""})
+        for spoken in ("末四碼 123", "申報者小明"):
+            result = self.header(spoken)
+            self.assertEqual((result["fields"], len(result["notes"])), ({}, 1), spoken)
+        self.assertEqual(self.fields("發票12月5日"), {"date": "2026-12-05"})
+        self.assertLessEqual(set(CLAIMANT_SPOKEN.values()), set(CLAIMANTS))
+
+    def test_line(self):
+        self.assertEqual(self.line("牛奶 2 瓶 折價10元 金額 150 元 帳別 A"),
+                         {"item": "牛奶", "qty": "2", "unit": "瓶", "discount": "10", "amount": "150", "account": "A"})
+        self.assertEqual(self.line("高麗菜兩件五十元賬別逼"), {"item": "高麗菜", "qty": "2", "unit": "件", "amount": "50", "account": "B"})
+        self.assertEqual(self.line("便當3個共270元"), {"item": "便當", "qty": "3", "unit": "其他", "amount": "270"})
+        self.assertEqual(self.line("牛奶兩瓶一百五"), {"item": "牛奶", "qty": "2", "unit": "瓶", "amount": "150"})
+
+    def test_line_keeps_numbers_in_item(self):
+        for spoken, item in {"可樂六瓶裝 兩件 88 元": "可樂六瓶裝", "一次性手套兩件99元": "一次性手套", "統一一百元": "統一",
+                             "三合一咖啡 $150": "三合一咖啡", "維他命B12 一瓶300元": "維他命B12"}.items():
+            self.assertEqual(self.line(spoken)["item"], item, spoken)
+
+    def test_line_common_items(self):
+        for spoken, want in {"瓦斯二十公斤 850元": ("瓦斯20KG", "C"), "電費計費期間十月到十一月 900元": ("電費_計費期間十月到十一月", "C"),
+                             "供品水果 300元": ("供品_水果", "D"), "蔬果 50元 帳別B": ("蔬果", "B")}.items():
+            fields = self.line(spoken)
+            self.assertEqual((fields["item"], fields["account"]), want, spoken)
+        self.assertNotIn("account", self.line("影印 5元"))
+
+    def test_many_lines_and_supplement(self):
+        entries = parse_lines("蔬果兩袋150元，下一筆，雞蛋120元帳別A 下一筆")
+        self.assertEqual([e["fields"]["item"] for e in entries], ["蔬果", "雞蛋"])
+        self.assertEqual(self.line("帳別A"), {"account": "A"})
+        self.assertEqual(self.line("金額 50"), {"amount": "50"})
+        self.assertEqual(parse_lines("口香糖 12.5元")[0], {"fields": {"item": "口香糖"}, "notes": ["「12.5」不是整數"]})
+
+
 class WebTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -886,6 +957,22 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.call("/api/records?start=x")[0], 400)
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/records")[0], 401)
+
+    def test_speech(self):
+        self.assertEqual(self.call("/api/speech", {"part": "lines", "text": "牛奶50元"})[0], 401)
+        self.rows.append(person("viewer", **{"add": "N"}))
+        self.call("/api/login", {"id": "viewer", "password": "correct-horse"})
+        self.assertEqual(self.call("/api/speech", {"part": "lines", "text": "牛奶50元"})[0], 403)
+        self.call("/api/login", {"id": "tester", "password": "correct-horse"})
+        self.assertEqual(self.call("/api/speech", {"part": "lines", "text": "牛奶50元"}),
+                         (200, {"entries": [{"fields": {"item": "牛奶", "amount": "50"}, "notes": []}]}))
+        self.assertEqual(self.call("/api/speech", {"part": "header", "text": "全聯 昨天"})[1]["entries"][0]["fields"],
+                         {"store": "全聯", "date": "2026-12-26"})
+        for body in ({"part": "other", "text": "牛奶"}, {"part": "lines", "text": " "}, {"part": "lines", "text": "長" * 1001}):
+            self.assertEqual(self.call("/api/speech", body)[0], 400)
+        with mock.patch.object(LocalStore, "aliases", side_effect=ConnectionError):  # 讀不到字典時仍可使用
+            self.assertEqual(self.call("/api/speech", {"part": "header", "text": "全聯"})[0], 200)
+        self.assertEqual(self.call("/api/drafts")[1], {"drafts": []})  # 只拆欄位,不存檔
 
     def test_scopes_over_http(self):
         self.call("/api/login", {"id": "tester", "password": "correct-horse"})

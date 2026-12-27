@@ -54,6 +54,12 @@ button:disabled { opacity:.5; cursor:default; }
 .actions input { width:20rem; max-width:100%; }
 .actions .day { display:flex; align-items:center; gap:.4rem; white-space:nowrap; } .actions .day input { width:10.5rem; }
 .ranges { flex-basis:100%; display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; padding-left:2rem; } .ranges [aria-pressed=true] { background:#12453b; border-color:#12453b; color:#fff; } .states { margin-top:-.35rem; } .states [aria-pressed=true]::before { content:"✓ "; } .ranges .hint { min-width:7em; font-size:.8rem; color:var(--muted); } #months { display:contents; } .ranges button { min-height:1.7rem; padding:.05rem .5rem; font-size:.8rem; }
+/* 語音輸入:按鈕在單頭、單身標題旁,聽到的原文和結果顯示在標題下方;語音填入的欄位用淺黃底提醒核對 */
+.section { display:flex; flex-wrap:wrap; align-items:center; gap:.35rem .75rem; margin:1.25rem 0 .5rem; } .section h2 { margin:0; }
+button.voice { min-height:2.1rem; padding:.15rem .8rem; background:#d5e3ea; border-color:#9db8c6; color:#1f3b63; } button.voice:hover:enabled { background:#1f3b63; border-color:#1f3b63; color:#fff; }
+button.voice.listening,button.voice.listening:hover:enabled { background:#d23b2c; border-color:#d23b2c; color:#fff; }
+.heard { margin-bottom:.6rem; padding:.5rem .8rem; background:var(--card); border:1px solid #9db8c6; border-left-width:4px; border-radius:6px; font-size:.925rem; overflow-wrap:anywhere; } .heard p { margin:0; } .heard .lack { color:var(--bad); }
+.voiced { background:var(--warn-bg); }
 .draft { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; margin-top:1rem; padding:.6rem .8rem; background:var(--warn-bg); border-radius:8px; }
 .scroll { overflow-x:auto; margin-top:1rem; } #count { margin:1rem 0 .4rem; } #count + .scroll { margin-top:0; }
 table { border-collapse:collapse; width:100%; background:var(--card); font-size:.925rem; }

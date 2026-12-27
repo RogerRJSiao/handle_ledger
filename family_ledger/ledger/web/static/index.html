@@ -35,9 +35,19 @@
   <main>
     <section id="view-new">
       <div id="drafts"></div>
-      <h2>單頭</h2>
+      <div class="section">
+        <h2>單頭</h2>
+        <button type="button" id="voice-header" class="voice">🎤 語音輸入單頭</button>
+        <span class="muted">例：「全聯，昨天，末四碼 1234，申報者 A」</span>
+      </div>
+      <div id="heard-header" class="heard" role="status" hidden></div>
       <div id="header-fields" class="fields header"></div>
-      <h2>單身</h2>
+      <div class="section">
+        <h2>單身</h2>
+        <button type="button" id="voice-lines" class="voice">🎤 語音輸入單身</button>
+        <span class="muted">例：「蔬果兩袋 150 元帳別 A，下一筆，環保袋一件 20 元」</span>
+      </div>
+      <div id="heard-lines" class="heard" role="status" hidden></div>
       <div id="lines"></div>
       <div class="actions">
         <button type="button" id="add-line">增加一筆</button>
