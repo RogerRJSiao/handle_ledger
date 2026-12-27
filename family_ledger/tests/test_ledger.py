@@ -220,6 +220,21 @@ class LedgerTests:
         self.fails(404, self.ledger.preview_draft, full("other"), draft)
         self.fails(404, self.ledger.preview_draft, full("tester"), "../users")
 
+    def test_listing_drafts_while_another_user_discards(self):
+        mine, other = self.save(), self.save(user="other")
+        discard = threading.Thread(target=self.ledger.discard_draft, args=(full("other"), other))
+        real = Path.glob
+        def glob_then_discard(path, pattern):  # 找到檔案之後、讀取之前,別人剛好捨棄草稿
+            found = list(real(path, pattern))
+            discard.start()
+            discard.join(0.2)
+            return found
+        with mock.patch.object(Path, "glob", glob_then_discard):
+            drafts = self.ledger.drafts(full("tester"))
+        discard.join()
+        self.assertEqual([d["id"] for d in drafts], [mine])
+        self.assertEqual(self.ledger.drafts(full("other")), [])
+
     def test_update_one_row(self):
         self.add(lines=[LINE, {**LINE, "item": "麵包"}])
         target = next(r for r in self.ledger.search(full("tester"), "牛奶")["rows"])

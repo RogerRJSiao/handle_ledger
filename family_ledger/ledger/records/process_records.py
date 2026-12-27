@@ -101,10 +101,11 @@ class Ledger:
 
     def drafts(self, user):
         found = []
-        for path in self.draft_dir.glob("*.json"):
-            draft = json.loads(path.read_text(encoding="utf-8"))
-            if draft["owner"] == user.id:
-                found.append(draft)
+        with self.lock:  # 會讀到所有人的草稿檔,不排隊時會和別人的儲存、捨棄互相干擾
+            for path in self.draft_dir.glob("*.json"):
+                draft = json.loads(path.read_text(encoding="utf-8"))
+                if draft["owner"] == user.id:
+                    found.append(draft)
         return sorted(found, key=lambda d: d["saved_at"], reverse=True)
 
     def discard_draft(self, user, draft_id):
