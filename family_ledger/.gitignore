@@ -1,0 +1,6 @@
+.env
+data/
+secrets/
+*service-account*.json
+*credentials*.json
+__pycache__/
