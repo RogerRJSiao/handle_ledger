@@ -45,6 +45,8 @@ def run(cfg):
     app = make_app(cfg, Auth(users, cfg.idle_seconds), Ledger(open_store(cfg), cfg.data_dir / "drafts"))
     server = make_server(cfg, app)
     print(f"已啟動:http://localhost:{cfg.port}  資料來源:{cfg.backend}  (Ctrl+C 結束)", flush=True)
+    if cfg.public_host:
+        print(f"手機網址:https://{cfg.public_host}  (需要另外執行 ngrok http 127.0.0.1:{cfg.port})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

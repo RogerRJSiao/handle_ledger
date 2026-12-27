@@ -4,6 +4,7 @@
 
 - [安裝與啟動](#安裝與啟動)
 - [連接 Google Sheet](#連接-google-sheet)
+- [用手機連線 (ngrok)](#用手機連線-ngrok)
 - [使用者權限](#使用者權限)
 - [記帳規則](#記帳規則)
 - [操作畫面](#操作畫面)
@@ -75,6 +76,29 @@ flowchart LR
 - **新增使用者：** 依上表共用兩份試算表；在三個分頁的保護範圍加入其 email (只允許擁有者和服務帳號編輯) ；把 email 和 `pwd` 字串填入權限表。
 - **停用使用者或金鑰外流：** 移除該 email 的共用和保護範圍權限；停用時另外修改 `status`。金鑰外流者重新申請。
 
+## 用手機連線 (ngrok)
+
+ngrok 給這台電腦一個 https 網址，手機從外面也能連進來。電腦要開著，程式和 ngrok 都要執行。
+
+> ⚠️ **網址是公開的**，知道的人都能開啟登入頁，只靠密碼保護。每個帳號都要用不容易猜的長密碼 (建議 12 碼以上) ，不用時關閉 ngrok。
+
+**第一次設定**
+
+1. 到 [ngrok](https://ngrok.com/) 註冊免費帳號，並[安裝 ngrok](https://ngrok.com/download/windows)：`winget install ngrok -s msstore`
+2. 在 ngrok 後台複製 authtoken，執行 `ngrok config add-authtoken <你的 authtoken>`。authtoken 等同密碼，不要放進 `.env`、專案資料夾或傳給別人。
+3. 在 ngrok 後台查看自己的固定網址 (dev domain) ，填入 `.env`，例如 `PUBLIC_HOST=example.ngrok-free.dev`。
+
+**每次使用**
+
+1. 按兩下 `start_ledger.bat`。
+2. 另開一個命令提示字元，執行 `ngrok http 127.0.0.1:8765`。
+3. 手機開啟 `https://` 加上自己的網址。第一次會看到 ngrok 的提醒頁，確認網址正確後按「Visit Site」。
+4. 用完後，在 ngrok 視窗按 `Ctrl+C`，手機就連不進來。
+
+- 只接受 `PUBLIC_HOST` 指定的網址。從這個網址登入，不分帳號累計失敗 30 次會暫停登入 5 分鐘，本機不受影響。
+- [免費版](https://ngrok.com/docs/pricing-limits/free-plan-limits)每月 20,000 次連線請求、1 GB 傳輸量 (2026-12 查詢) 。
+- 資料會經過 ngrok 的伺服器。
+
 ## 使用者權限
 
 權限表是第一份試算表的**第一個分頁** (程式只讀這一頁) ，第一列為欄位名稱：
@@ -138,7 +162,7 @@ flowchart TD
 
 **限制**
 
-- 只能從執行程式的電腦開啟網頁 (TODO: 手機使用屬第二階段) 。
+- 預設只能從執行程式的電腦開啟網頁；手機要另外設定 [ngrok](#用手機連線-ngrok)。
 - Google Sheet 的欄位名稱不可更改。
 
 ## 操作畫面

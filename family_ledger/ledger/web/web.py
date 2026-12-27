@@ -26,11 +26,12 @@ log = logging.getLogger("ledger")
 
 
 def make_app(cfg, auth, ledger):
-    def api(method, path, env, token):
+    def api(method, path, env, token, public):
+        secure = "; Secure" if public else ""  # 對外網址是 https,cookie 不能經由 http 送出
         body = {}
         if method == "POST":
             size = int(env.get("CONTENT_LENGTH") or 0)
-            if size > 200_000:
+            if not 0 <= size <= 200_000:
                 raise AppError(413, "資料太大")
             raw = env["wsgi.input"].read(size)
             # 自訂標頭加上 SameSite cookie,擋掉其他網站代發的請求
@@ -48,16 +49,16 @@ def make_app(cfg, auth, ledger):
             if not login_id or not password:
                 raise AppError(400, "帳號和密碼都要輸入")
             try:
-                new = auth.login(login_id, password)
+                new = auth.login(login_id, password, public)
             except PermissionError:
                 raise AppError(429, "嘗試次數過多,請 5 分鐘後再試")
             if not new:
                 raise AppError(401, "帳號或密碼不正確")
-            return {"user": new[1].id}, f"sid={new[0]}; Path=/; HttpOnly; SameSite=Strict"
+            return {"user": new[1].id}, f"sid={new[0]}; Path=/; HttpOnly; SameSite=Strict{secure}"
 
         if (method, path) == ("POST", "/api/logout"):  # 讀不到權限表時也要能登出
             auth.logout(token)
-            return {}, "sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            return {}, f"sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}"
 
         # /api/session 只查詢、不延長登入時間
         user = auth.user_for(token, touch=path != "/api/session")
@@ -107,18 +108,19 @@ def make_app(cfg, auth, ledger):
 
     def app(env, start_response):
         method, path = env["REQUEST_METHOD"], env.get("PATH_INFO", "/")
-        host = env.get("HTTP_HOST", "").rsplit(":", 1)[0]
+        host = env.get("HTTP_HOST", "").rsplit(":", 1)[0].lower()
+        public = bool(cfg.public_host) and host == cfg.public_host
         cookie, status = None, 200
         kind = "application/json"
         try:
-            if host not in ("localhost", "127.0.0.1"):
-                raise AppError(403, "只能從本機開啟")
+            if host not in ("localhost", "127.0.0.1") and not public:
+                raise AppError(403, "這個網址沒有開放,請確認 .env 的 PUBLIC_HOST")
             if method == "GET" and path in FILES:
                 name, kind = FILES[path]
                 payload = (STATIC / name).read_bytes()
             else:
                 morsel = SimpleCookie(env.get("HTTP_COOKIE", "")).get("sid")
-                result = api(method, path, env, morsel.value if morsel else "")
+                result = api(method, path, env, morsel.value if morsel else "", public)
                 if isinstance(result, tuple):
                     result, cookie = result
                 payload = json.dumps(result, ensure_ascii=False).encode()

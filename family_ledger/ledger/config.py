@@ -1,5 +1,6 @@
 """設定值:環境變數優先,其次是專案根目錄的 .env。"""
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,7 @@ class Config:
     idle_seconds: float = 1800
     port: int = 8765
     data_dir: Path = ROOT / "data"
+    public_host: str = ""  # 手機連線用的對外網址(只有主機名稱);空白時只能從本機開啟
 
 
 def load_config(env_file=ROOT / ".env") -> Config:
@@ -34,7 +36,10 @@ def load_config(env_file=ROOT / ".env") -> Config:
         idle_seconds=float(get("IDLE_MINUTES", "30")) * 60,
         port=int(get("PORT", "8765")),
         data_dir=Path(get("DATA_DIR", str(ROOT / "data"))),
+        public_host=re.sub(r"^https?://|/+$", "", get("PUBLIC_HOST").strip().lower()),
     )
+    if cfg.public_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", cfg.public_host):
+        raise SystemExit("PUBLIC_HOST 只填一個網址,例如 example.ngrok-free.dev")
     if cfg.backend not in ("local", "google"):
         raise SystemExit("BACKEND 只能是 local 或 google")
     if cfg.backend == "google" and not (cfg.sheet_id and cfg.credentials):

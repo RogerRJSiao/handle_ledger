@@ -7,6 +7,8 @@ from ..rules.validate_fields import clean
 from .verify_users import verify_password
 
 MAX_FAILURES, LOCK_SECONDS = 5, 300
+MAX_PUBLIC_FAILURES = 30  # 從對外網址登入失敗的總次數,不分帳號;超過時只鎖對外網址,本機仍可登入
+PUBLIC = object()
 
 
 class Auth:
@@ -15,24 +17,42 @@ class Auth:
         self.sessions, self.failures = {}, {}
         self.lock = threading.Lock()
 
-    def login(self, login_id, password):
+    def _count(self, key, change):
+        count, since = self.failures.get(key, (0, 0))
+        if count + change > 0:
+            self.failures[key] = (count + change, self.clock() if change > 0 else since)
+        else:
+            self.failures.pop(key, None)
+
+    def login(self, login_id, password, public=False):
         """成功回傳 (session token, User);失敗回傳 None;嘗試過多時丟出 PermissionError。"""
         key = clean(login_id).casefold()
+        limits = {key: MAX_FAILURES} | ({PUBLIC: MAX_PUBLIC_FAILURES} if public else {})
         with self.lock:
-            count, since = self.failures.get(key, (0, 0))
-            if count >= MAX_FAILURES and self.clock() - since < LOCK_SECONDS:
-                raise PermissionError
-            if count >= MAX_FAILURES:
-                self.failures.pop(key)
-        user = self.directory.find(key, self.directory.LOGIN_MAX_AGE)
+            if len(self.failures) > 1000:  # 只清掉過期的,不能讓人用大量假帳號洗掉鎖定
+                self.failures = {k: v for k, v in self.failures.items() if self.clock() - v[1] < LOCK_SECONDS}
+            for name, limit in limits.items():
+                count, since = self.failures.get(name, (0, 0))
+                if count >= limit and self.clock() - since < LOCK_SECONDS:
+                    raise PermissionError
+                if count >= limit:
+                    self.failures.pop(name)
+            for name in limits:  # 先算一次失敗,同時送出很多次也不能超過上限
+                self._count(name, 1)
+        try:
+            user = self.directory.find(key, self.directory.LOGIN_MAX_AGE)
+        except Exception:  # 讀不到權限表,不算輸錯密碼
+            with self.lock:
+                for name in limits:
+                    self._count(name, -1)
+            raise
         good = verify_password(password, user.pwd if user else "")
         with self.lock:
             if not good:
-                if len(self.failures) > 1000:
-                    self.failures.clear()
-                self.failures[key] = (self.failures.get(key, (0, 0))[0] + 1, self.clock())
                 return None
             self.failures.pop(key, None)
+            if public:
+                self._count(PUBLIC, -1)
             token = secrets.token_urlsafe(32)
             self.sessions[token] = [user, self.clock()]
             return token, user

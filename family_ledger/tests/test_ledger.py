@@ -3,13 +3,14 @@ import json
 import logging
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from ledger.users.auth import Auth
-from ledger.config import Config
-from ledger.rules.validate_fields import ACCOUNTS, CHANGE_DAYS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
+from ledger.users.auth import MAX_PUBLIC_FAILURES, Auth
+from ledger.config import Config, load_config
+from ledger.rules.validate_fields import ACCOUNTS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
 from ledger.storage.access_sheets import LOG,MAIN, GoogleStore, LocalStore, StoreError
 from ledger.users.verify_users import (ALL, USER_COLUMNS, Directory, User, csv_source, google_source, hash_password, open_users, parse_users,
@@ -762,6 +763,53 @@ class AuthTest(unittest.TestCase):
         self.time += 301
         self.assertTrue(self.auth.login("tester", "correct-horse"))
 
+    def test_lockout_cannot_be_flooded(self):
+        for _ in range(5):
+            self.auth.login("tester", "wrong")
+        with mock.patch("ledger.users.auth.verify_password", return_value=False):
+            for i in range(1100):
+                self.auth.login(f"fake{i}", "wrong")
+        with self.assertRaises(PermissionError):
+            self.auth.login("tester", "correct-horse")
+
+    def test_parallel_guesses_are_limited(self):
+        gate, calls = threading.Event(), []
+        def slow(*args):
+            calls.append(1)
+            gate.wait(5)
+            return False
+        def guess():
+            try:
+                self.auth.login("tester", "wrong")
+            except PermissionError:
+                pass
+        with mock.patch("ledger.users.auth.verify_password", slow):
+            threads = [threading.Thread(target=guess) for _ in range(20)]
+            for t in threads:
+                t.start()
+            time.sleep(.2)
+            gate.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(calls), 5)
+
+    def test_public_limit_keeps_local_login(self):
+        self.assertTrue(self.auth.login("tester", "correct-horse", True))
+        with mock.patch("ledger.users.auth.verify_password", return_value=False):
+            for i in range(MAX_PUBLIC_FAILURES):
+                self.assertIsNone(self.auth.login(f"fake{i}", "wrong", True))
+        with self.assertRaises(PermissionError):
+            self.auth.login("tester", "correct-horse", True)
+        self.assertTrue(self.auth.login("tester", "correct-horse"))
+        self.time += 301
+        self.assertTrue(self.auth.login("tester", "correct-horse", True))
+
+    def test_unreadable_table_is_not_a_failure(self):
+        with mock.patch.object(self.auth.directory, "find", side_effect=ConnectionError):
+            for _ in range(8):
+                self.assertRaises(ConnectionError, self.auth.login, "tester", "correct-horse", True)
+        self.assertTrue(self.auth.login("tester", "correct-horse", True))
+
     def test_changes_apply_to_open_sessions(self):
         token = self.auth.login("tester", "correct-horse")[0]
         self.rows = [person(mod_scope="B", read_scope="BC")]
@@ -790,7 +838,7 @@ class WebTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        cfg = Config(port=0, data_dir=root)
+        cfg = Config(port=0, data_dir=root, public_host="family.ngrok-free.dev")
         self.rows = [person(), person("bc", read_scope="BC", mod_scope="B", **{"del": "N"})]
         directory = Directory(self.source)
         directory.MAX_AGE = directory.LOGIN_MAX_AGE = 0
@@ -869,6 +917,33 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.call("/api/login", login, **{"X-Ledger": ""})[0], 403)
         self.assertEqual(self.call("/", Host="evil.example")[0], 403)
         self.assertEqual(self.call("/../users.json")[0], 401)
+
+    def test_public_host(self):
+        login, phone = {"id": "tester", "password": "correct-horse"}, {"Host": "Family.ngrok-free.dev"}
+        self.assertEqual(self.call("/", **phone)[0], 200)
+        self.assertEqual(self.call("/api/records", **phone)[0], 401)
+        self.assertEqual(self.call("/api/login", login, **phone)[0], 200)
+        self.assertIn("; Secure", self.set_cookie)
+        self.assertEqual(self.call("/api/records", **phone)[0], 200)
+        self.call("/api/login", login)
+        self.assertNotIn("Secure", self.set_cookie)  # 本機是 http
+        for host in ("other.ngrok-free.dev", "family.ngrok-free.dev.evil.example", ""):
+            self.assertEqual(self.call("/", Host=host)[0], 403, host)
+
+    def test_public_host_setting(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict("os.environ", {"PUBLIC_HOST": ""}):
+            env = Path(temp) / ".env"
+            for text, want in {"": "", "https://Family.ngrok-free.dev/": "family.ngrok-free.dev"}.items():
+                env.write_text(f"PUBLIC_HOST={text}", encoding="utf-8")
+                self.assertEqual(load_config(env).public_host, want)
+            for text in ("*", "*.ngrok-free.dev", "a.dev,b.dev", "localhost"):
+                env.write_text(f"PUBLIC_HOST={text}", encoding="utf-8")
+                self.assertRaises(SystemExit, load_config, env)
+
+    def test_no_accounts_before_login(self):  # 登入前就能下載的檔案不能出現真的帳號
+        for path in ("/", "/app.js", "/style.css"):
+            text = self.call(path)[1].decode()
+            self.assertFalse([n for n in CLAIMANTS if len(n) > 1 and n in text], path)
 
 
 if __name__ == "__main__":

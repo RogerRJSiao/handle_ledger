@@ -11,11 +11,12 @@ let options, draftId = null, saveTimer, idleTimer, saving = Promise.resolve(), d
 async function api(path, body) {
   let response;
   try {
-    response = await fetch("/api/" + path, body === undefined ? {} : {
+    response = await fetch("/api/" + path, body === undefined ? { headers: { "ngrok-skip-browser-warning": "1" } } : {
       method: "POST", headers: { "Content-Type": "application/json", "X-Ledger": "1" }, body: JSON.stringify(body),
     });
   } catch { throw new Error("連不到系統,請確認程式仍在執行"); }
-  const data = await response.json();
+  let data;
+  try { data = await response.json(); } catch { throw new Error("連不到系統,請確認電腦上的程式和 ngrok 仍在執行"); } // ngrok 的錯誤頁不是 JSON
   if (response.status === 401 && path !== "login") showLogin(data.error);
   if (!response.ok) throw Object.assign(new Error(data.error), { data, status: response.status });
   if (options && path !== "session") watchIdle();
