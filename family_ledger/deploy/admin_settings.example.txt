@@ -1,0 +1,13 @@
+# 家庭記帳平台 管理者提供的預設值 (範例)。
+# 管理者:複製成 admin_settings.txt,填好後交給使用者。這個範例檔會納入版控,不要填真實的 ID。
+# 使用者:執行 家庭記帳_03_填寫設定.bat,把收到的 admin_settings.txt 拖進視窗,檔案放哪裡都可以
+# (放在 family_ledger\deploy 資料夾時,第一題直接按 Enter 就會使用)
+# 填好的 admin_settings.txt 內含試算表 ID,不可納入版控或公開
+BACKEND=google
+# 試算表的網址或 ID (網址中 /d/ 和 /edit 之間的字串),兩份不能相同
+SHEET_ID_USERS_CONFIG=
+SHEET_ID_LEDGER_RAW=
+IDLE_MINUTES=30
+PORT=8765
+# 手機連線用的網址,留空代表保留使用者原本的內容;要讓使用者自己填,請刪除這一行
+PUBLIC_HOST=
