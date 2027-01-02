@@ -2,6 +2,7 @@ import base64
 import http.client
 import json
 import logging
+import re
 import tempfile
 import threading
 import time
@@ -13,8 +14,10 @@ from unittest import mock
 
 from openpyxl import load_workbook
 
+from deploy import deploy_guide
 from ledger.users.auth import MAX_PUBLIC_FAILURES, Auth
 from ledger.config import Config, load_config
+from deploy.fill_env import admin_settings, run as fill_env
 from ledger.rules.parse_speech import CLAIMANT_SPOKEN, number, parse_header, parse_lines
 from ledger.rules.validate_fields import ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
@@ -1435,6 +1438,99 @@ class WebTest(unittest.TestCase):
         self.assertNotIn("Secure", self.set_cookie)  # 本機是 http
         for host in ("other.ngrok-free.dev", "family.ngrok-free.dev.evil.example", ""):
             self.assertEqual(self.call("/", Host=host)[0], 403, host)
+
+    def test_deploy_guide(self):
+        account = "svc@example.iam.gserviceaccount.com"
+        answers = iter(["", "tester", "not-an-account", account, "", ""])
+        passwords = iter(["correct-horse", "typo", "short", "short", "correct-horse", "correct-horse"])
+        shown = []
+        with tempfile.TemporaryDirectory() as temp, mock.patch("builtins.print"):
+            root = Path(temp)
+            (root / ".env.example").write_text("BACKEND=local", encoding="utf-8")
+            deploy_guide.run(root, lambda _: next(answers), lambda _: next(passwords), shown.append)
+            path = root / "data" / "mail_draft.txt"
+            text = path.read_text(encoding="utf-8-sig")
+            self.assertEqual((shown, (root / ".env").read_text(encoding="utf-8")), ([str(path)], "BACKEND=local"))
+        self.assertTrue(verify_password("correct-horse", re.search(r"scrypt\$\S+", text).group()))
+        self.assertIn(account, text)
+        self.assertNotIn("correct-horse", text)  # 草稿只放雜湊,不放密碼
+        self.assertTrue(deploy_guide.mailto("", "a b\n").endswith("body=a%20b%0D%0A"))
+
+    def test_fill_env(self):
+        users, ledger = "U" * 30, "L" * 30
+        with tempfile.TemporaryDirectory() as temp, mock.patch("builtins.print") as shown, mock.patch.dict("os.environ", clear=True):
+            root, key = Path(temp) / "app", Path(temp) / "key.json"
+            (root / "secrets").mkdir(parents=True)
+            (root / ".env.example").write_text("# 說明\nBACKEND=local\nSHEET_ID_USERS_CONFIG=\nIDLE_MINUTES=30\nOTHER=x\nPUBLIC_HOST=\n", encoding="utf-8")
+            for path in (key, root / "secrets" / "key.json"):
+                path.write_text('{"type": "service_account"}', encoding="utf-8")
+            env = root / ".env"
+            asked = []
+
+            def fill(*answers, admin=""):  # 第一題是管理者設定檔的路徑
+                rest = iter((admin, *answers))
+                asked.clear()
+                result = fill_env(root, lambda prompt: (asked.append(prompt), next(rest))[1])
+                self.assertEqual(list(rest), [])
+                return result, env.read_text(encoding="utf-8")
+
+            # 沒有 .env 時先複製;本機試用不問 Google 的設定。有內容的先問要不要更新,空白的直接問
+            self.assertEqual(fill("local", "", "", ""), (0, (root / ".env.example").read_text(encoding="utf-8")))
+            self.assertEqual(["已經有資料" in prompt for prompt in asked[1:]], [False, True, False, False])
+            # 輸入錯誤時重問;網址會取出 ID;註解和其他設定保留,缺少的設定加在最後
+            result, text = fill("gogle", "Google",f"https://docs.google.com/spreadsheets/d/{users}/edit#gid=0", users, ledger,
+                                str(root / "secrets" / "key.json"), str(root / "none.json"), f'"{key}"', "y", "0", "45", "80", "9000", "https://A.ngrok-free.dev/")
+            self.assertEqual((result, text), (0, f"# 說明\nBACKEND=google\nSHEET_ID_USERS_CONFIG={users}\nIDLE_MINUTES=45\nOTHER=x\nPUBLIC_HOST=a.ngrok-free.dev\n"
+                                                 f"SHEET_ID_LEDGER_RAW={ledger}\nGOOGLE_APPLICATION_CREDENTIALS={key}\nPORT=9000\n"))
+            self.assertEqual(load_config(env).port, 9000)
+            # 不輸入 y 就保留;輸入 y 後按 Enter 也保留;PUBLIC_HOST 可以清空。畫面上不顯示完整的試算表 ID
+            shown.reset_mock()
+            self.assertEqual(fill("", "n", "", "", "y", "", "", "y", "-"), (0, text.replace("a.ngrok-free.dev", "")))
+            self.assertNotIn(users, str(shown.mock_calls))
+            # 中途取消不會改到內容
+            before = env.read_text(encoding="utf-8")
+            with self.assertRaises(KeyboardInterrupt):
+                fill_env(root, mock.Mock(side_effect=["", "local", KeyboardInterrupt]))
+            self.assertEqual(env.read_text(encoding="utf-8"), before)
+            env.write_text("BACKEND=google\n", encoding="utf-8")
+            # 兩份試算表和金鑰路徑不能空白,按 Enter 會重問
+            self.assertEqual(fill("", "", users, "", ledger, "", str(key), "", "", "")[0], 0)
+            # 原本是 local,資料來源直接按 Enter 就改成 google
+            env.write_text("BACKEND=local\n", encoding="utf-8")
+            self.assertEqual(fill("", users, ledger, str(key), "", "", ""),
+                             (0, f"BACKEND=google\nSHEET_ID_USERS_CONFIG={users}\nSHEET_ID_LEDGER_RAW={ledger}\nGOOGLE_APPLICATION_CREDENTIALS={key}\n"))
+            # 管理者提供的項目直接套用不詢問;金鑰路徑不帶入,格式不對的照常詢問,試算表 ID 不完整顯示
+            env.unlink()
+            admin = root / "deploy" / "admin_settings.txt"
+            admin.parent.mkdir()
+            given = f"# 管理者\nBACKEND=google\nSHEET_ID_USERS_CONFIG={users}\nSHEET_ID_LEDGER_RAW={ledger}\nIDLE_MINUTES=20\n"
+            admin.write_text(given + f"PORT=abc\nPUBLIC_HOST=b.ngrok-free.dev\nGOOGLE_APPLICATION_CREDENTIALS={root / 'none.json'}\n", encoding="utf-8")
+            shown.reset_mock()
+            self.assertEqual(fill("", str(key), ""),
+                             (0, f"# 說明\nBACKEND=google\nSHEET_ID_USERS_CONFIG={users}\nIDLE_MINUTES=20\nOTHER=x\nPUBLIC_HOST=b.ngrok-free.dev\n"
+                                 f"SHEET_ID_LEDGER_RAW={ledger}\nGOOGLE_APPLICATION_CREDENTIALS={key}\n"))
+            for secret in (users, ledger):
+                self.assertNotIn(secret, str(shown.mock_calls) + str(asked))
+            # 管理者把手機網址留空時不詢問,也不清掉原本的
+            admin.write_text(given + "PORT=9000\nPUBLIC_HOST=\n", encoding="utf-8")
+            text = fill("")[1]
+            self.assertIn("PUBLIC_HOST=b.ngrok-free.dev\n", text)
+            self.assertIn("PORT=9000\n", text)
+            # 兩份試算表給同一個 ID 時不採用
+            admin.write_text(f"SHEET_ID_USERS_CONFIG={users}\nSHEET_ID_LEDGER_RAW={users}\n", encoding="utf-8")
+            self.assertEqual(admin_settings(admin, root), {})
+            admin.unlink()
+            # 把設定檔拖進視窗,路徑可能有引號;找不到檔案或拖錯檔案時重問
+            outside = Path(temp) / "admin reply.txt"
+            outside.write_text(given + "PORT=9100\n", encoding="utf-8")
+            env.unlink()
+            result, text = fill(str(key), f'"{outside}"', str(key), "", admin=str(root / "none.txt"))
+            self.assertEqual((result, len(asked)), (0, 5))
+            self.assertIn("PORT=9100\n", text)
+            self.assertIn(f"GOOGLE_APPLICATION_CREDENTIALS={key}\n", text)
+            # 少了權限表,啟動前的檢查也不能通過
+            env.write_text(f"BACKEND=google\nSHEET_ID_LEDGER_RAW={ledger}\nGOOGLE_APPLICATION_CREDENTIALS={key}\n", encoding="utf-8")
+            self.assertRaises(SystemExit, load_config, env)
 
     def test_public_host_setting(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict("os.environ", {"PUBLIC_HOST": ""}):
