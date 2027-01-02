@@ -31,7 +31,7 @@ button:disabled { opacity:.5; cursor:default; }
   #rights { padding:.5rem; } #rights th,#rights td { padding:.35rem .3rem; } }
 @media (max-width:520px) { .bar h1 { flex-basis:100%; order:-1; } .who { margin-left:0; order:-1; } #switch,#logout { order:-1; min-height:2.25rem; padding:.1rem .5rem; font-size:.9rem; } #switch span { display:none; } #who { min-height:1.8rem; padding:0 .3rem 0 0; } #rights { right:auto; left:0; } #rights th,#rights td { padding:.35rem .22rem; } }
 [aria-pressed=true] { border-color:var(--accent); color:var(--accent); font-weight:700; }
-.mode,.notice { margin:0; padding:.6rem 1rem; background:var(--warn-bg); } .notice { background:#e3f3ea; color:var(--good); }
+.mode,.notice { margin:0; padding:.6rem 1rem; background:var(--warn-bg); } .notice { background:#e3f3ea; color:var(--good); } .notice.bad { background:var(--bad-bg); color:var(--bad); font-weight:700; }
 .error { color:var(--bad); margin:0; white-space:pre-line; } .muted { color:var(--muted); font-size:.875rem; } .good { color:var(--good); }
 .fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(11rem,1fr)); gap:.75rem; align-items:end; grid-auto-flow:dense; }
 .header { grid-template-columns:minmax(0,1.4fr) repeat(3,minmax(0,1fr)); } /* 店名最多 10 個字,欄位較寬 */
@@ -90,7 +90,7 @@ button.del,.badge.del { border-color:#d23b2c; color:var(--bad); } button.del:hov
 button.remove,button.danger { background:#fde4e1; border-color:#d23b2c; color:var(--bad); } button.remove:hover,button.danger:hover:enabled { background:#d23b2c; border-color:#d23b2c; color:#fff; }
 td.untouched { white-space:nowrap; color:var(--muted); } td.person { line-height:1.35; } td.person > * { display:block; } td.person small { font-size:.8em; } /* 第一行是帳號 id,第二行是時戳 */
 td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
-tr.bad td { background:var(--bad-bg); } tr.changed td { background:var(--warn-bg); } tr.gone td { color:#c3cbc9; background:var(--bg); }
+tr.bad td { background:var(--bad-bg); } tr.bad td:last-child { color:var(--bad); } tr.changed td { background:var(--warn-bg); } tr.gone td { color:#c3cbc9; background:var(--bg); }
 /* 是否異動、建檔記錄、異動記錄:標題深藍,內容淺復古藍 */
 th.log,#rights thead th { background:#1f3b63; } td.log { background:#d5e3ea; } tr.gone td.log { background:#e3ecf0; color:#b2bfc5; }
 /* 核定記錄:標題鉻黃配深色字,內容淺黃 */

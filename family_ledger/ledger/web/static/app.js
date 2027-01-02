@@ -26,7 +26,10 @@ function watchIdle() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => api("session").catch(() => {}), options.idle_seconds * 1000 + 1000);
 }
-function notify(text) { $("notice").textContent = text; $("notice").hidden = !text; }
+function notify(text, bad = false) { // bad:錯誤警示,用紅色;其他通知用綠色
+  $("notice").textContent = text; $("notice").hidden = !text; $("notice").classList.toggle("bad", bad);
+}
+const warn = (error) => notify(error.message, true);
 
 // ---- 登入 ----
 function showLogin(message = "") {
@@ -48,8 +51,8 @@ async function start() {
   $("switch").hidden = !options.approve.length;
   watchIdle(); newDraft(); activeTab = canAdd ? "new" : "records"; showMode(false);
   if (canAdd) { loadTopStores(); await listDrafts(); }
-  else if (canRead.length) await loadRecords().catch((e) => notify(e.message));
-  else notify("這個帳號沒有任何帳別的權限,請聯絡管理者");
+  else if (canRead.length) await loadRecords().catch(warn);
+  else notify("這個帳號沒有任何帳別的權限,請聯絡管理者", true);
 }
 
 // ---- 頁首:點名字才展開權限表格 ----
@@ -78,7 +81,7 @@ $("login").onsubmit = async (event) => {
   } catch (error) { $("login-error").textContent = error.message; }
 };
 $("logout").onclick = async () => {
-  try { await flush(); await api("logout", {}); showLogin("已登出"); } catch (error) { notify(error.message); }
+  try { await flush(); await api("logout", {}); showLogin("已登出"); } catch (error) { warn(error); }
 };
 
 // ---- 表單 ----
@@ -197,7 +200,7 @@ function newDraft() { fillDraft({ header: { date: dayText() }, lines: [] }); }
 // ---- 草稿自動儲存 ----
 function changed() {
   dirty = true; $("saved").textContent = "尚未儲存";
-  clearTimeout(saveTimer); saveTimer = setTimeout(() => flush().catch((e) => { $("saved").textContent = e.message; }), 1000);
+  clearTimeout(saveTimer); saveTimer = setTimeout(() => flush().catch((e) => { $("saved").replaceChildren(el("span", { className: "error", textContent: e.message })); }), 1000);
 }
 function flush() { // 依序儲存,避免同一張單產生兩份草稿
   clearTimeout(saveTimer);
@@ -223,10 +226,10 @@ async function listDrafts() {
   $("drafts").replaceChildren(...drafts.filter((d) => d.id !== draftId).map((draft) => {
     const open = el("button", { type: "button", textContent: "繼續編輯" });
     const drop = el("button", { type: "button", textContent: "捨棄" });
-    open.onclick = async () => { try { await flush(); fillDraft(draft); await listDrafts(); } catch (e) { notify(e.message); } };
+    open.onclick = async () => { try { await flush(); fillDraft(draft); await listDrafts(); } catch (e) { warn(e); } };
     drop.onclick = async () => {
       if (!confirm("確定捨棄這份草稿?捨棄後無法復原。")) return;
-      try { await api(`drafts/${draft.id}/discard`, {}); await listDrafts(); } catch (e) { notify(e.message); }
+      try { await api(`drafts/${draft.id}/discard`, {}); await listDrafts(); } catch (e) { warn(e); }
     };
     const name = `${draft.header.store || "未填店名"},${draft.lines.length} 筆,${draft.saved_at} 儲存`;
     return el("div", { className: "draft" }, el("span", { textContent: "未完成草稿:" + name }), el("span", { className: "grow" }), open, drop);
@@ -392,7 +395,7 @@ async function previewDraft() {
 }
 $("preview").onclick = async () => {
   notify(""); $("preview").disabled = true;
-  try { await previewDraft(); } catch (error) { notify(error.message); } finally { $("preview").disabled = false; }
+  try { await previewDraft(); } catch (error) { warn(error); } finally { $("preview").disabled = false; }
 };
 
 // ---- 店名字典 ----
@@ -410,7 +413,7 @@ $("store").querySelector("form").onsubmit = async (event) => {
   try {
     await api("stores", { alias: $("store-alias").textContent, standard: event.target.standard.value });
     $("store").close(); await afterStore();
-  } catch (error) { $("store-error").textContent = error.message; if (!$("store").open) notify(error.message); }
+  } catch (error) { $("store-error").textContent = error.message; if (!$("store").open) warn(error); }
 };
 
 // ---- 查詢、修改、刪除 ----
@@ -458,7 +461,7 @@ async function loadRecords() {
     const edit = el("button", { type: "button", className: "mod", textContent: "修改" });
     const drop = el("button", { type: "button", className: "del", textContent: "刪除" });
     edit.onclick = () => openEdit(row);
-    drop.onclick = () => previewChange(row, "delete", {}).catch((e) => notify(e.message));
+    drop.onclick = () => previewChange(row, "delete", {}).catch(warn);
     return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...recordCells(row));
   })) : el("p", { className: "muted", textContent: "沒有符合的資料" }));
 }
@@ -470,7 +473,7 @@ function markRange(range) {
 function applyRange(range, from, to) {
   $("search").start.value = from; $("search").end.value = to;
   markRange(range); notify("");
-  loadRecords().catch((e) => notify(e.message));
+  loadRecords().catch(warn);
 }
 document.querySelectorAll("[data-range]").forEach((button) => {
   const days = Number(button.dataset.range);
@@ -483,7 +486,7 @@ const keepAllStates = () => keepButtons.forEach((b) => b.setAttribute("aria-pres
 keepButtons.forEach((button) => {
   button.onclick = () => {
     button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") === "false"));
-    notify(""); loadRecords().catch((e) => notify(e.message));
+    notify(""); loadRecords().catch(warn);
   };
 });
 // 申報帳別:可以複選,一個都沒選就是全部
@@ -495,7 +498,7 @@ function showAccounts() {
     b.onclick = () => {
       pickedAccounts = pick; showAccounts(); notify("");
       [...$("accounts").querySelectorAll("button")].find((x) => x.textContent === name).focus();
-      loadRecords().catch((e) => notify(e.message));
+      loadRecords().catch(warn);
     };
     return b;
   };
@@ -518,7 +521,7 @@ function showMonths(latest) { // latest 例如 2026-12:列出這個月和前兩�
   markRange(activeRange);
 }
 for (const name of ["start", "end"]) $("search")[name].addEventListener("input", () => markRange($("search").start.value || $("search").end.value ? null : "0"));
-$("search").onsubmit = (event) => { event.preventDefault(); notify(""); loadRecords().catch((e) => notify(e.message)); };
+$("search").onsubmit = (event) => { event.preventDefault(); notify(""); loadRecords().catch(warn); };
 
 let editing = null;
 function openEdit(row) {
@@ -535,7 +538,7 @@ function openEdit(row) {
 }
 $("edit").querySelector("form").onsubmit = (event) => {
   event.preventDefault();
-  previewChange(editing, "update", read($("edit-fields")), $("whole").checked).catch((e) => { $("edit").close(); notify(e.message); });
+  previewChange(editing, "update", read($("edit-fields")), $("whole").checked).catch((e) => { $("edit").close(); warn(e); });
 };
 async function previewChange(row, action, fields, whole = false) {
   notify("");
@@ -577,7 +580,7 @@ function resetAudit() {
   for (const id of ["audit-list", "audit-states", "audit-months", "audit-accounts", "audit-ranges"]) $(id).replaceChildren();
 }
 function auditFailed(error) { // 讀取失敗時把原因寫在清單的位置,才不會看起來像沒有資料
-  notify(error.message); auditRows = []; showPicked();
+  warn(error); auditRows = []; showPicked();
   $("audit-list").replaceChildren(el("p", { className: "error", textContent: `讀取失敗：${error.message}` }));
 }
 function reloadAudit() { notify(""); loadAudit().catch(auditFailed); }
@@ -642,7 +645,7 @@ function showPicked(note = "", error = "") {
   for (const [state, { button, verb }] of Object.entries(DECISIONS)) { // 看全部時可能選到已經是該狀態的資料,要先取消勾選
     const done = rows.filter((row) => row["核定狀態"] === state).length;
     $(button).disabled = !rows.length || done > 0;
-    if (done) $("audit-picked").textContent += `。其中 ${done} 筆${STATES[state]}，不能再${verb}`;
+    if (done) $("audit-picked").append(el("span", { className: "error", textContent: `。其中 ${done} 筆${STATES[state]}，不能再${verb}` }));
   }
   $("audit-note").classList.toggle("shown", rows.length > 1 && canApprove() && !error); // 選兩筆以上、而且能核定時才提醒
   $("audit-error").textContent = error;
@@ -724,7 +727,7 @@ async function confirmSettle(rows, send, dialog) {
   });
   fill(); suggest();
 }
-for (const decision in DECISIONS) $(DECISIONS[decision].button).onclick = () => confirmAudit(decision).catch((e) => notify(e.message));
+for (const decision in DECISIONS) $(DECISIONS[decision].button).onclick = () => confirmAudit(decision).catch(warn);
 
 // ---- 分頁與對話框 ----
 let activeTab = "new", reviewing = false;
@@ -742,7 +745,7 @@ $("switch").onclick = async () => {
     await flush();
     if (reviewing) await loadAudit().catch(auditFailed);
     else if (activeTab === "records") await loadRecords(); // 核定記錄可能剛變動
-  } catch (error) { notify(error.message); }
+  } catch (error) { warn(error); }
 };
 function showTab(name) {
   activeTab = name;
@@ -753,7 +756,7 @@ function showTab(name) {
 $("tab-new").onclick = () => { showTab("new"); };
 $("tab-records").onclick = async () => {
   stopVoice(); notify(""); showTab("records");
-  try { await flush(); await loadRecords(); } catch (error) { notify(error.message); }
+  try { await flush(); await loadRecords(); } catch (error) { warn(error); }
 };
 document.querySelectorAll("[data-close]").forEach((b) => { b.onclick = () => b.closest("dialog").close(); });
 
