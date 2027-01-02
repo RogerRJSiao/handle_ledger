@@ -47,7 +47,7 @@
 
    ![金鑰已下載](images/Google_API_service_account_08.png)
 
-3. 把金鑰檔移到**專案資料夾以外**的位置 (可改成較短的檔名) ，並把完整路徑填入 `.env` 的 `GOOGLE_APPLICATION_CREDENTIALS`。
+3. 把金鑰檔移到**專案資料夾以外**的位置 (可改成較短的檔名) 。之後執行 `family_ledger` 資料夾的 `家庭記帳_03_填寫設定.bat`，把金鑰檔拖進視窗。
 
    ![存放金鑰檔](images/Google_API_service_account_09.png)
 

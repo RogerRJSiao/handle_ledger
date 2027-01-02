@@ -1,6 +1,6 @@
-# 家庭記帳平台 (第一階段：地端網頁)
+# 家庭記帳平台
 
-在自己電腦上開啟的記帳網頁，資料存在本機 (試用) 或 Google Sheet (正式) 。需要 Python 3.10 以上。
+在自己電腦上開啟的記帳網頁，資料存在本機 (試用) 或 Google Sheet (正式) 。需要 Python 3.9 以上。
 
 - [安裝與啟動](#安裝與啟動)
 - [連接 Google Sheet](#連接-google-sheet)
@@ -18,32 +18,51 @@
 
 ```mermaid
 flowchart LR
-    A[安裝 Python] --> B[下載程式] --> C[安裝套件] --> D[建立 .env] --> E[設定密碼] --> F[啟動]
+    A[安裝 Python] --> B[下載程式] --> C[安裝環境] --> D[部署指引] --> E[管理者開通] --> F[填寫設定] --> G[啟動]
 ```
 
-1. 安裝 [Python](https://www.python.org/downloads/)，安裝畫面勾選「Add python.exe to PATH」。
+1. 安裝 [Python](https://www.python.org/downloads/) (3.9 以上) ，安裝畫面勾選「Add python.exe to PATH」。
 2. 下載程式：`git clone https://github.com/RogerRJSiao/handle_ledger.git`，或在 [GitHub 頁面](https://github.com/RogerRJSiao/handle_ledger)按「Code」→「Download ZIP」。打不開請向管理者要權限。
-3. 開啟命令提示字元，安裝套件並建立設定檔 (路徑換成實際位置) ：
+3. 打開 `family_ledger` 資料夾，按兩下 `家庭記帳_01_安裝環境.bat`。它會建立虛擬環境 `.venv`，並檢查、安裝需要的套件。
 
-   ```bat
-   cd /d C:\handle_ledger\family_ledger
-   python -m pip install -r requirements.txt
-   copy .env.example .env
-   ```
+   ![安裝環境完成畫面](../images/ledger_family_deploy_01.png)
 
-4. 設定密碼 (至少 8 碼) ，會得到一行 `scrypt$` 開頭的字串：
+4. 按兩下 `家庭記帳_02_部署指引.bat`，依畫面輸入登入帳號、密碼 (至少 8 碼) 和服務帳號 email。它會：
+   - 在還沒有 `.env` 時建立一份。
+   - 把密碼轉成 `scrypt$` 開頭的字串 (不儲存密碼本身) 。
+   - 做成給管理者的電郵草稿 `data/mail_draft.txt`，可用記事本或預設郵件程式開啟。程式不會自己寄出。
 
-   ```bat
-   python manage.py hashpw
-   ```
+   ![部署指引和電郵草稿](../images/ledger_family_deploy_02.png)
 
-5. 把字串填進[權限表](#使用者權限)的 `pwd` 欄：
-   - **本機試用：** 先執行 `python manage.py check-users` 建立 `data/local_users.csv`，在裡面新增一列。
-   - **連 Google Sheet：** 把字串交給管理者 (不要傳密碼本身) ，並完成[連接 Google Sheet](#連接-google-sheet)。
-6. 執行 `python manage.py check-users` 確認帳號可登入。
-7. 按兩下 `start_ledger.bat`，開啟 http://localhost:8765 。使用期間不要關閉黑色視窗。
+5. 把草稿寄給管理者。管理者把字串填進[權限表](#使用者權限)的 `pwd` 欄。
+   - **本機試用：** 自己執行 `.venv\Scripts\python manage.py check-users` 建立 `data/local_users.csv`，在裡面新增一列。
+   - **連 Google Sheet：** 另外完成[連接 Google Sheet](#連接-google-sheet)。
+6. 按兩下 `家庭記帳_03_填寫設定.bat`，依畫面[填寫設定](#填寫設定-env)。本機試用可以略過。
 
-**更新程式：** 先關閉程式。用 Git 的人執行 `git pull`；下載 ZIP 的人解壓到新資料夾，再把舊的 `.env` 和 `data` 複製過去。最後重新安裝套件。
+   ![填寫設定畫面](../images/ledger_family_deploy_03.png)
+
+7. 執行 `.venv\Scripts\python manage.py check-users` 確認帳號可登入。
+8. 按兩下 `家庭記帳_04_啟動記帳.bat`，開啟 http://localhost:8765 。使用期間不要關閉黑色視窗。
+
+   ![啟動記帳和登入畫面](../images/ledger_family_deploy_04.png)
+
+本頁的指令都在 `family_ledger` 資料夾的命令提示字元執行。只想重新產生密碼字串時，執行 `.venv\Scripts\python manage.py hashpw`。
+
+**更新程式：** 先關閉程式。用 Git 的人執行 `git pull`；下載 ZIP 的人解壓到新資料夾，再把舊的 `.env` 和 `data` 複製過去 (`.venv` 不要複製) 。最後再執行一次 `家庭記帳_01_安裝環境.bat`。資料夾搬家後，要刪除 `.venv` 再重新安裝。
+
+### 填寫設定 (.env)
+
+`家庭記帳_03_填寫設定.bat` 會逐項詢問，之後要修改設定也用它：
+
+- 沒有 `.env` 時，先從 `.env.example` 複製一份。
+- 資料來源 `BACKEND` 直接按 Enter 就設成 `google`；本機試用要輸入 `local`。
+- 第一題把管理者回信附的 `admin_settings.txt` 拖進視窗。裡面列出的項目直接寫入 `.env`，不再詢問，通常只要再拖入金鑰檔。`PUBLIC_HOST=` 留空代表保留原本的內容。
+- 第一題直接按 Enter 時，會用 `family_ledger\deploy` 資料夾裡的 `admin_settings.txt`；沒有這個檔案就逐項詢問。要改管理者給的項目，先刪掉該檔案裡的那一行。
+- 其他已經有內容的項目會顯示目前的值 (試算表 ID 只顯示頭尾 4 碼) ，輸入 `y` 才更新，直接按 Enter 保留；空白的項目可以直接填寫或略過。
+- 用 `google` 時，`SHEET_ID_USERS_CONFIG`、`SHEET_ID_LEDGER_RAW` 和 `GOOGLE_APPLICATION_CREDENTIALS` 不能空白，按 Enter 會重新詢問。
+- 試算表可以貼整個網址，金鑰檔可以拖進視窗。格式不對、找不到金鑰檔，或金鑰放在專案資料夾裡時，會要求重新輸入。
+- 資料來源是 `local` 時，不會詢問試算表和金鑰。
+- 全部問完才存檔，中途按 `Ctrl+C` 不會更動內容。記帳程式執行中時，要重新啟動才會生效。
 
 ## 連接 Google Sheet
 
@@ -66,16 +85,14 @@ flowchart LR
 
 1. 在 Google Cloud 建立專案，啟用 Google Sheets API。
 2. 建立服務帳號並下載金鑰 (JSON) ，放在**專案資料夾以外**，例如 `C:\family_ledger_key\service_account.json`。金鑰不要交給任何人。
-3. 把下列資料交給管理者：
-   - 1️⃣ 想使用的登入帳號 (`id`)
-   - 2️⃣ `hashpw` 產生的 `scrypt$` 開頭字串 (不是密碼本身)
-   - 3️⃣ 服務帳號的 **email** (不是金鑰檔)
-4. 在 `.env` 設定 `BACKEND=google`、兩份試算表的 ID (網址中 `/d/` 和 `/edit` 之間的字串) ，以及 `GOOGLE_APPLICATION_CREDENTIALS` (金鑰檔完整路徑) 。
+3. 執行 `家庭記帳_02_部署指引.bat`，依畫面輸入想使用的登入帳號 (`id`) 、密碼和服務帳號 **email** (不是金鑰檔) ，把產生的申請信寄給管理者。信裡只有密碼雜湊，不含密碼本身。
+4. 管理者開通後會回傳 `admin_settings.txt`。執行 `家庭記帳_03_填寫設定.bat`，把它和金鑰檔依序拖進視窗。沒有設定檔時 (例如管理者自己) ，`BACKEND` 直接按 Enter 就是 `google`，再依畫面填入兩份試算表的網址或 ID，以及金鑰檔完整路徑。
 
 ### 🧑‍💼 管理者
 
-- **第一次建置：** 執行 `python manage.py init-sheet`，建立「申報資料」「店名字典」「異動紀錄」「結算資料」「中分類」五個分頁 (已有內容的分頁不會更動) 。「中分類」由人工維護，程式只讀取，新建立時要自行填入內容。
-- **新增使用者：** 依上表共用兩份試算表；在三個分頁的保護範圍加入其 email (只允許擁有者和服務帳號編輯) ；把 email 和 `pwd` 字串填入權限表。
+- **第一次建置：** 執行 `.venv\Scripts\python manage.py init-sheet`，建立「申報資料」「店名字典」「異動紀錄」「結算資料」「中分類」五個分頁 (已有內容的分頁不會更動) 。「中分類」由人工維護，程式只讀取，新建立時要自行填入內容。
+- **新增使用者：** 依上表共用兩份試算表；在「申報資料」「店名字典」「異動紀錄」「結算資料」四個分頁的保護範圍加入其 email (只允許擁有者和服務帳號編輯) ；把 email 和 `pwd` 字串填入權限表。
+- **提供設定檔：** 製作 `admin_settings.txt` 交給使用者，格式和 `.env` 相同，可填 `BACKEND`、`SHEET_ID_USERS_CONFIG`、`SHEET_ID_LEDGER_RAW`、`IDLE_MINUTES`、`PORT`、`PUBLIC_HOST`。要讓使用者自己填手機網址時，不要放 `PUBLIC_HOST` 這一行。內含試算表 ID，不可納入版控或公開。
 - **停用使用者或金鑰外流：** 移除該 email 的共用和保護範圍權限；停用時另外修改 `status`。金鑰外流者重新申請。
 
 ## 用手機連線 (ngrok)
@@ -88,11 +105,11 @@ ngrok 給這台電腦一個 https 網址，手機從外面也能連進來。電�
 
 1. 到 [ngrok](https://ngrok.com/) 註冊免費帳號，並[安裝 ngrok](https://ngrok.com/download/windows)：`winget install ngrok -s msstore`
 2. 在 ngrok 後台複製 authtoken，執行 `ngrok config add-authtoken <你的 authtoken>`。authtoken 等同密碼，不要放進 `.env`、專案資料夾或傳給別人。
-3. 在 ngrok 後台查看自己的固定網址 (dev domain) ，填入 `.env`，例如 `PUBLIC_HOST=example.ngrok-free.dev`。
+3. 在 ngrok 後台查看自己的固定網址 (dev domain) ，用 `家庭記帳_03_填寫設定.bat` 填入 `PUBLIC_HOST`，例如 `example.ngrok-free.dev`。如果 03 沒有問這一項，先刪除 `admin_settings.txt` 裡的 `PUBLIC_HOST` 那一行。
 
 **每次使用**
 
-1. 按兩下 `start_ledger.bat`。
+1. 按兩下 `家庭記帳_04_啟動記帳.bat`。
 2. 另開一個命令提示字元，執行 `ngrok http 127.0.0.1:8765 --url https://<自己的網址>`，網址和 `PUBLIC_HOST` 相同 (記帳程式啟動時會顯示完整指令，可直接複製) 。沒有加 `--url` 時可能會用到隨機網址，手機會顯示 `ERR_NGROK_3200`。
 3. 手機開啟 `https://` 加上自己的網址。第一次會看到 ngrok 的提醒頁，確認網址正確後按「Visit Site」。
 4. 用完後，在 ngrok 視窗按 `Ctrl+C`，手機就連不進來。
@@ -395,16 +412,20 @@ flowchart TD
 ## 開發與測試
 
 ```bat
-python -m unittest
-python -m tests.demo
+.venv\Scripts\python -m unittest
+.venv\Scripts\python -m tests.demo
 ```
 
 `tests.demo` 是不留資料的試用環境：開啟 http://localhost:8766 ，帳號 `tester`、密碼 `demo-only-pass` (其他權限的測試帳號見 `tests/demo.py` 開頭) 。
 
 | 位置 | 內容 |
 |---|---|
+| `家庭記帳_01_安裝環境.bat`、`家庭記帳_02_部署指引.bat`、`家庭記帳_03_填寫設定.bat`、`家庭記帳_04_啟動記帳.bat` | 建立虛擬環境和安裝套件、申請帳號、填寫 `.env`、啟動網頁 |
 | `manage.py` | 指令：`hashpw`、`check-users`、`init-sheet`、`run` |
 | `ledger/config.py` | 讀取 `.env` 和環境變數 |
+| `deploy/setup_env.py` | 建立虛擬環境、安裝套件 (`家庭記帳_01_安裝環境.bat` 使用) |
+| `deploy/deploy_guide.py` | 部署指引和申請信草稿 (`家庭記帳_02_部署指引.bat` 使用) |
+| `deploy/fill_env.py` | 建立和填寫 `.env` (`家庭記帳_03_填寫設定.bat` 使用) |
 | `ledger/rules/validate_fields.py` | 欄位規則；常用品項 `COMMON_ITEMS`、固定店名 `PINNED_STORES`、可異動天數 `CHANGE_DAYS` |
 | `ledger/rules/parse_speech.py` | 把語音辨識的句子拆成單頭、單身欄位 |
 | `ledger/records/process_records.py` | 登錄作業：草稿、比對、寫入、修改、刪除、排序 |
