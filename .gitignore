@@ -9,6 +9,7 @@ secrets/
 *service-account*.json
 *credentials*.json
 
-# Python 快取和紀錄檔
+# Python 虛擬環境、快取和紀錄檔
+.venv/
 __pycache__/
 *.log
