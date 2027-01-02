@@ -2,12 +2,16 @@
 
 Approvals 由 process_records.Ledger 繼承,共用它的 store、lock,寫入和異動紀錄用它的 _write。
 """
+import base64
 import re
 from collections import Counter
 
-from ..rules.validate_fields import APPROVAL_FIELDS, DECISIONS, SEARCH_FIELDS, clean, compact, valid_date
+from ..rules.validate_fields import ACCOUNTS, APPROVAL_FIELDS, DECISIONS, SEARCH_FIELDS, clean, compact, valid_date
 from . import common
 from .common import AppError, check_range, digest
+from .export_settlements import build_xlsx
+
+NOT_SETTLED = dict.fromkeys(("月結年月", "認列碼", "中分類", "認列說明", "認列狀態"), "")  # 還沒有結算資料的紀錄,這些欄位是空白
 
 
 def can_approve(user, row):
@@ -59,6 +63,42 @@ class Approvals:
                 "rows": [{**r, "version": digest(r), **(
                     {"code": of(r, "認列碼"), "month": of(r, "月結年月"), "category": names.get(of(r, "中分類"), of(r, "中分類"))} if r["核定狀態"] == "approved"
                     else {"code": "", "month": "", "category": ""})} for r in rows[:limit]]}
+
+    def settlement_file(self, start="", end="", accounts=(), valid_only=False):
+        """下載用的月結資料。登入的人都可以下載全部帳別,不受權限表的帳別範圍限制。
+
+        申報資料和結算資料用 record_id 合併成一張大表,檔名最後是讀取資料的時間。
+        活頁「結算_valid」是月結年月在 start 到 end 之間、已核定的資料。「結算_all」另外加上待核定、已退件、已刪除的,這些還沒有有效的月結年月,
+        所以不限月份。valid_only 是 True 時只有「結算_valid」。
+        兩個月份都空白時用最新的月結年月;accounts 空白時是全部帳別。total 只計算已核定的。counts 是條件內各狀態的筆數。file 是 base64 的 .xlsx,沒有資料時是空的。
+        """
+        picked = sorted(set(accounts) or ACCOUNTS)
+        if not set(picked) <= set(ACCOUNTS):
+            raise AppError(400, "帳別不正確")
+        if any(month and not re.fullmatch("20[0-9]{2}(0[1-9]|1[0-2])", month) for month in (start, end)):
+            raise AppError(400, "月結年月不正確")
+        with self.lock:
+            records, settled = self.store.records(), self._settled()
+            names, stamp = {c["中分類"]: c["完整名稱"] for c in self.store.categories()}, common.now()
+        state_of = lambda r: "deleted" if r["申報狀態"] == "deleted" else approval_state(r)
+        rows = [{**NOT_SETTLED, **settled.get(r["record_id"], {}), **r} for r in records if r["申報狀態"] in ("active", "deleted")]
+        months = sorted({r["月結年月"] for r in rows} - {""}, reverse=True) or [stamp[:7].replace("-", "")]  # 都還沒核定過時用當月
+        start = start or end or months[0]
+        end = end or start
+        if start > end:
+            raise AppError(400, "開始月結年月不能晚於結束月結年月")
+        rows = [r for r in rows if r["申報帳別"] in picked and (state_of(r) != "approved" or start <= r["月結年月"] <= end)]
+        # 兩個活頁都依月結年月、申報帳別、認列碼、日期遞增;從未核定過、沒有月結年月的排最後,和 Excel 的遞增排序相同
+        rows.sort(key=lambda r: (not r["月結年月"], r["月結年月"], r["申報帳別"], r["認列碼"], r["日期"], r["建檔時戳"]))
+        listed = [{**r, "中分類": names.get(r["中分類"]) or r["中分類"]} for r in rows]
+        valid = [r for r in listed if state_of(r) == "approved"]
+        sheets = {"結算_valid": valid} if valid_only else {"結算_valid": valid, "結算_all": listed}
+        counts = Counter(map(state_of, rows))
+        name = f"家庭申報結算_{start}-{end}_{''.join(picked)}_{re.sub('[-:]', '', stamp).replace(' ', '_')}.xlsx"
+        return {"months": months, "start": start, "end": end, "name": name,
+                "counts": {state: counts[state] for state in (*DECISIONS, "pending", "deleted")},
+                "total": sum(r["金額"] for r in valid if isinstance(r["金額"], int)),
+                "file": base64.b64encode(build_xlsx(sheets)).decode() if any(sheets.values()) else ""}
 
     def settle_options(self, user, ids, month=""):
         """核定視窗要顯示的內容:這一批的建議認列碼、可選的中分類,以及先前認列過的內容。

@@ -77,6 +77,11 @@ def make_app(cfg, auth, ledger):
             if parts == ["approvals"]:
                 query = parse_qs(env.get("QUERY_STRING", ""))
                 return ledger.approvals(user, query.get("state", ["pending"])[0], *(query.get(name, [""])[0] for name in ("q", "start", "end", "month", "account")))
+            if parts == ["approvals", "file"]:
+                query = parse_qs(env.get("QUERY_STRING", ""))
+                return ledger.settlement_file(*(query.get(name, [""])[0] for name in ("start", "end")),
+                                              accounts=[a for a in query.get("accounts", [""])[0].split(",") if a],
+                                              valid_only=query.get("valid", [""])[0] == "1")
             if parts == ["drafts"]:
                 return {"drafts": ledger.drafts(user)}
             if parts == ["stores"]:

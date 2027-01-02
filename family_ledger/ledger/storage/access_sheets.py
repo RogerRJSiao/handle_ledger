@@ -12,7 +12,8 @@ from ..rules.validate_fields import COLUMNS, INT_FIELDS
 # 第二份 Google Sheet(記帳資料,.env 的 SHEET_ID_LEDGER_RAW)的分頁名稱
 MAIN, DICT, LOG = "申報資料", "店名字典", "異動紀錄"
 SETTLE, CATEGORY = "結算資料", "中分類"  # 核定時寫入結算資料;中分類由人工維護,程式只讀取
-# 各分頁第一列的標題。讀取時必須完全相符(含順序;結算資料可以任意調換順序),否則停止作業
+ANY_ORDER = (MAIN, SETTLE)  # 讀寫時依欄位名稱對應
+# 各分頁第一列的標題。讀取時必須完全相符(含順序;ANY_ORDER 的分頁可以調換順序),否則停止作業
 HEADERS = {
     MAIN: COLUMNS,  # 記帳明細;欄位定義在 rules/validate_fields.py
     DICT: ["別名", "標準店名", "建檔人員", "建檔時戳"],  # 輸入的店名對應到標準店名
@@ -72,7 +73,7 @@ class _Base:
         header = [str(v) for v in values[0]] if values else []
         if tab == CATEGORY:
             header = header[:len(expected)]
-        if (sorted(header) != sorted(expected)) if tab == SETTLE else (header != expected):
+        if (sorted(header) != sorted(expected)) if tab in ANY_ORDER else (header != expected):
             raise StoreError(f"「{tab}」分頁的標題列與系統不符,已停止作業以免寫錯欄位")
         return header, [_to_dict(header, v) for v in values[1:]]
 
@@ -83,16 +84,17 @@ class _Base:
         return [r for r in self._table(MAIN) if r["record_id"]]
 
     def append_records(self, rows):
-        self._append(MAIN, [[r[c] for c in COLUMNS] for r in rows])
+        header = self._read(MAIN)[0]
+        self._append(MAIN, [[r[c] for c in header] for r in rows])  # 依分頁目前的欄位順序
 
     def replace_records(self, rows):
         """一次請求取代全部列,不會只寫到一半。"""
-        table, targets = self._table(MAIN), {}
+        (header, table), targets = self._read(MAIN), {}
         for row in rows:
             hits = [i for i, r in enumerate(table, start=2) if r["record_id"] == row["record_id"]]
             if len(hits) != 1:
                 raise StoreError("找不到唯一對應的那筆資料,未做任何變更")
-            targets[hits[0]] = [row[c] for c in COLUMNS]
+            targets[hits[0]] = [row[c] for c in header]
         self._replace(MAIN, targets)
         saved = self.records()
         if any([r for r in saved if r["record_id"] == row["record_id"]] != [row] for row in rows):

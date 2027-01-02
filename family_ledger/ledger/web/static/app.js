@@ -729,6 +729,51 @@ async function confirmSettle(rows, send, dialog) {
 }
 for (const decision in DECISIONS) $(DECISIONS[decision].button).onclick = () => confirmAudit(decision).catch(warn);
 
+// ---- 下載結算資料:在視窗裡選條件,先看筆數再下載 ----
+async function openDownload() {
+  let ready = null, loads = 0;
+  const option = (value, text = value) => el("option", { value, textContent: text });
+  const from = el("select", { onchange: () => refresh() }), to = el("select", { onchange: () => refresh() });
+  const accounts = options.all_accounts.map((a) => el("input", { type: "checkbox", value: a, checked: true, onchange: () => refresh() })); // 可複選,預設全選;不受自己的帳別範圍限制
+  const validOnly = el("input", { type: "checkbox", onchange: () => refresh() }); // 勾選時檔案只有活頁「結算_valid」
+  const summary = el("p", { role: "status" }), others = el("p", { className: "muted" });
+  const aboutAll = ({ approved, deleted, pending, rejected }) => { // 活頁「結算_all」的筆數說明
+    const rest = [["已刪除", deleted], ["待核定", pending], ["已退件", rejected]].filter(([, n]) => n).map(([label, n]) => `${label} ${n} 筆`).join("、");
+    return `共 ${approved + deleted + pending + rejected} 筆${rest ? `，包含${rest} (不限月結年月)` : ""}`;
+  };
+  const row = (label, ...boxes) => el("span", { className: "check-row", role: "group", ariaLabel: label }, el("span", { textContent: label + "：" }), ...boxes);
+  const check = (box, text) => el("label", { className: "check" }, box, text);
+  async function refresh(start = from.value, end = to.value) {
+    const turn = ++loads, current = () => turn === loads && from.isConnected; // 已改選別的條件或開了別的視窗
+    const picked = accounts.filter((box) => box.checked).map((box) => box.value);
+    ready = null; $("confirm").disabled = true; $("review-error").textContent = picked.length ? "" : "請至少選一個帳別"; summary.textContent = picked.length ? "讀取中…" : ""; others.textContent = "";
+    if (!picked.length) return;
+    try {
+      const fresh = await api("approvals/file?" + new URLSearchParams({ start, end, accounts: picked.join(), valid: validOnly.checked ? "1" : "" }));
+      if (!current()) return;
+      for (const [select, value] of [[from, fresh.start], [to, fresh.end]]) {
+        select.replaceChildren(...fresh.months.map((m) => option(m))); select.value = value;
+      }
+      summary.textContent = `結算_valid：已核定 ${fresh.counts.approved} 筆，合計 ${fresh.total.toLocaleString()} 元`;
+      others.textContent = !validOnly.checked ? `結算_all：${aboutAll(fresh.counts)}` : "";
+      ready = fresh; $("confirm").disabled = !fresh.file;
+    } catch (error) { if (current()) { summary.textContent = ""; $("review-error").textContent = error.message; } }
+  }
+  review({
+    title: "下載結算資料 (草稿)", ok: false, error: "", button: "下載 Excel", style: "download",
+    body: [el("div", { className: "settle-top" }, el("label", { textContent: "開始月結年月" }, from), el("label", { textContent: "結束月結年月" }, to),
+      row("可選帳別", ...accounts.map((box) => check(box, box.value))),
+      row("特殊篩選", check(validOnly, "只下載有效結算資料 (排除已刪除/待核定/已退件)"))), summary, others],
+    action: () => {
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(ready.file), (c) => c.charCodeAt(0))], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+      el("a", { href: url, download: ready.name }).click(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+      return { message: `已下載 ${ready.name}，結算_valid ${ready.counts.approved} 筆，合計 ${ready.total.toLocaleString()} 元${validOnly.checked ? "" : `；結算_all ${aboutAll(ready.counts)}`}` };
+    },
+  });
+  await refresh(auditMonth, auditMonth); // 月份預設和清單目前的篩選相同
+}
+$("download").onclick = () => { stopVoice(); notify(""); openDownload(); };
+
 // ---- 分頁與對話框 ----
 let activeTab = "new", reviewing = false;
 function showMode(review) { // 登錄作業和審核作業共用同一個登入,切換回來時停在原本的分頁
@@ -736,6 +781,7 @@ function showMode(review) { // 登錄作業和審核作業共用同一個登入,
   $("title").textContent = document.title = "家庭記帳平台-" + (review ? "審核作業" : "登錄作業");
   $("switch").replaceChildren("⇄ ", el("span", { textContent: "切換到" }), review ? "登錄作業" : "審核作業"); // 手機上省略「切換到」
   $("main").classList.toggle("reviewing", review); $("tabs").hidden = review; $("view-review").hidden = !review;
+  $("download").hidden = !review && options.approve.length > 0; // 沒有核定權限的人進不了審核作業,改在登錄作業下載
   if (review) $("view-new").hidden = $("view-records").hidden = true;
   else showTab(activeTab);
 }

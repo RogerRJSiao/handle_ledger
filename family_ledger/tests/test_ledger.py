@@ -1,3 +1,4 @@
+import base64
 import http.client
 import json
 import logging
@@ -6,15 +7,18 @@ import threading
 import time
 import unittest
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
+
+from openpyxl import load_workbook
 
 from ledger.users.auth import MAX_PUBLIC_FAILURES, Auth
 from ledger.config import Config, load_config
 from ledger.rules.parse_speech import CLAIMANT_SPOKEN, number, parse_header, parse_lines
 from ledger.rules.validate_fields import ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
-from ledger.storage.access_sheets import CATEGORY, LOG, MAIN, SEED_CATEGORIES, SETTLE, GoogleStore, LocalStore, StoreError
+from ledger.storage.access_sheets import CATEGORY, HEADERS, LOG, MAIN, SEED_CATEGORIES, SETTLE, GoogleStore, LocalStore, StoreError
 from ledger.users.verify_users import (ALL, USER_COLUMNS, Directory, User, csv_source, google_source, hash_password, open_users, parse_users,
                                        verify_password)
 from ledger.web.web import make_app, make_server
@@ -476,6 +480,74 @@ class LedgerTests:
         self.fails(403, self.ledger.settle_options, limited("viewer", "ABCDE", "", "", ""), [ids["牛奶"]])
         self.fails(404, self.ledger.settle_options, limited("bc", "BC", "BC"), [ids["牛奶"]])
         self.fails(400, self.ledger.settle_options, full("boss"), [])
+
+    def test_settlement_file(self):
+        get = self.ledger.settlement_file
+        sheets = lambda result: load_workbook(BytesIO(base64.b64decode(result["file"]))).worksheets
+        table = lambda tab: [dict(zip([c.value for c in tab[1]], [c.value for c in row])) for row in tab.iter_rows(min_row=2)]
+        items = lambda result, at=0: [(row["品項或說明"], row["核定狀態"]) for row in table(sheets(result)[at])]  # at 是活頁:0 結算_valid、1 結算_all
+        counts = lambda result: [result["counts"][state] for state in ("approved", "pending", "rejected", "deleted")]
+        self.assertEqual((get()["months"], get()["start"], counts(get()), get()["file"]), (["202612"], "202612", [0, 0, 0, 0], ""))
+        self.add({"store": "7-11"}, [{**LINE, "item": n, "account": a} for n, a in (("=1+1", "E"), ("雞蛋", "A"), ("便當", "A"), ("未核定", "A"))])
+        self.approve("便當", "=1+1", note="12-1")
+        self.approve("雞蛋", month="202612")
+        result = get("202701", "202701")
+        self.assertEqual((result["months"], counts(result), result["total"], result["name"]),
+                         (["202701", "202612"], [2, 1, 0, 0], 360, "家庭申報結算_202701-202701_ABCDE_20261227_120000.xlsx"))
+        self.assertEqual((get()["start"], get()["end"]), ("202701", "202701"))  # 沒有指定時用最新的月份
+        # 欄位順序固定,狀態是中文;內容全部是文字、靠左對齊
+        big = table(sheets(result)[0])
+        columns = ["月結年月", "收支", "認列碼", "中分類", "認列金額", "認列說明", "申報帳別", "申報者", "店名", "日期", "申報號碼", "項次", "品項或說明",
+                   "數量", "計價單位", "折價", "金額", "申報狀態", "核定狀態", "核定人員"]
+        self.assertEqual([[c.value for c in tab[1]] for tab in sheets(result)], [columns, columns])
+        main = {r["品項或說明"]: r for r in self.store.records()}
+        for row, category, code in zip(big, ("A10食物品水", "E30新購汰舊"), ("01A01", "01E01")):
+            expected = {k: str(v) or None for k, v in main[row["品項或說明"]].items() if k in columns} | {
+                "申報狀態": "有效", "核定狀態": "已核定", "月結年月": "202701", "中分類": category, "認列碼": code, "認列說明": "12-1",
+                "收支": "支", "認列金額": "-180"}
+            self.assertEqual(row, expected)
+        cells = [c for tab in sheets(result) for row in tab.iter_rows(min_row=2) for c in row]
+        self.assertEqual(({c.data_type for c in cells if c.value is not None}, {c.alignment.horizontal for c in cells}), ({"s"}, {"left"}))
+        self.assertEqual([(r["品項或說明"], r["認列碼"]) for r in big], [("便當", "01A01"), ("=1+1", "01E01")])
+        self.assertEqual([(tab.title, tab.max_row) for tab in sheets(result)], [("結算_valid", 3), ("結算_all", 4)])
+        # 月份區間和帳別
+        both = get("202612", "202701")
+        self.assertEqual((items(both), both["name"]), ([("雞蛋", "已核定"), ("便當", "已核定"), ("=1+1", "已核定")], "家庭申報結算_202612-202701_ABCDE_20261227_120000.xlsx"))
+        self.assertEqual((items(get("202612", "202701", ["A"])), get("202701", "202701", ["A"])["name"]),
+                         ([("雞蛋", "已核定"), ("便當", "已核定")], "家庭申報結算_202701-202701_A_20261227_120000.xlsx"))
+        several = get("202612", "202701", ["E", "B"])
+        self.assertEqual((items(several), several["name"], counts(several)), ([("=1+1", "已核定")], "家庭申報結算_202612-202701_BE_20261227_120000.xlsx", [1, 0, 0, 0]))
+        self.fails(400, get, "202701", "202612")
+        self.fails(400, get, "2027-1")
+        self.fails(400, get, "202701", "202701", ["A", "X"])
+        # 已刪除、待核定、已退件只在結算_all,不限月份,不計入合計
+        rows = {r["品項或說明"]: r for r in self.ledger.search(full("tester"))["rows"]}
+        self.change(rows["便當"], "update", self.fields(item="便當", amount="999"))
+        self.change(rows["=1+1"], "delete")
+        result = get("202701")
+        self.assertEqual((items(result), items(result, 1), counts(result), result["total"]), ([], [("便當", "待核定"), ("=1+1", "已刪除"), ("未核定", "待核定")], [0, 2, 0, 1], 0))
+        self.assertEqual([(r["申報狀態"], r["核定狀態"], r["金額"], r["收支"], r["認列金額"]) for r in table(sheets(result)[1])],
+                         [("有效", "待核定", "999", None, None), ("已刪除", "已刪除", "180", None, None), ("有效", "待核定", "180", None, None)])  # 沒有認列就沒有收支和認列金額
+        self.assertEqual(get("202701", valid_only=True)["file"], "")  # 沒有有效的資料時不產生檔案
+        row = next(r for r in self.ledger.approvals(full("boss"))["rows"] if r["品項或說明"] == "未核定")
+        self.ledger.commit_approvals(full("boss"), "rejected", [{"record_id": row["record_id"], "version": row["version"]}])
+        result = get("202612", "202701")
+        self.assertEqual((items(result), items(result, 1), counts(result), result["total"]),
+                         ([("雞蛋", "已核定")], [("雞蛋", "已核定"), ("便當", "待核定"), ("=1+1", "已刪除"), ("未核定", "已退件")], [1, 1, 1, 1], 180))
+        self.assertEqual(counts(get("202612", "202612", ["E"])), [0, 0, 0, 1])  # 帳別仍然要符合
+        result = get("202612", "202701", valid_only=True)
+        self.assertEqual(([t.title for t in sheets(result)], items(result), result["total"]), (["結算_valid"], [("雞蛋", "已核定")], 180))
+
+    def test_settlement_file_order(self):
+        for receipt, day in (("0001", "2026-12-26"), ("0002", "2026-12-20")):
+            self.add({"receipt": receipt, "date": day}, [{**LINE, "item": n + receipt[-1], "account": a} for n, a in (("乙", "B"), ("甲", "A"), ("丙", "A"), ("丁", "A"))])
+        self.approve("乙1", "乙2", "甲1", "甲2")  # 同一次核定的認列碼相同,再依日期
+        self.approve("丙1", month="202612")
+        self.approve("丙2")
+        book = load_workbook(BytesIO(base64.b64decode(self.ledger.settlement_file("202612", "202701")["file"])))
+        names = [[row[list(r.value for r in tab[1]).index("品項或說明")].value for row in tab.iter_rows(min_row=2)] for tab in book.worksheets]
+        valid = ["丙1", "甲2", "甲1", "丙2", "乙2", "乙1"]
+        self.assertEqual(names, [valid, valid + ["丁2", "丁1"]])  # 沒有月結年月的排最後
 
     def test_settlement_typed_code(self):
         self.add(lines=[{**LINE, "item": n, "account": "B" if n == "香皂" else "A"} for n in ("牛奶", "雞蛋", "便當", "香皂")])
@@ -947,6 +1019,17 @@ class GoogleLedgerTest(LedgerTests, unittest.TestCase):
         with self.assertRaises(StoreError):
             self.ledger.preview_draft(full("tester"), self.save())
 
+    def test_record_columns_any_order(self):
+        sheet = self.store.book.worksheet(MAIN)
+        order = [*COLUMNS[:3], "日期", "申報者", "申報號碼", *COLUMNS[6:]]
+        sheet.rows[0] = list(order)
+        raw = lambda: [dict(zip(order, r)) for r in sheet.rows[1:]]
+        self.add()
+        self.assertEqual([(r["日期"], r["申報者"], r["申報號碼"], r["項次"]) for r in raw()], [("2026-12-26", "brown", "Y0372", 1)])
+        self.change(self.ledger.search(full("tester"))["rows"][0], "update", self.fields(item="便當", amount="999"))
+        self.assertEqual((sheet.rows[0], raw()), (order, self.store.records()))
+        self.assertEqual((raw()[0]["品項或說明"], raw()[0]["金額"], raw()[0]["申報號碼"]), ("便當", 999, "Y0372"))
+
     def test_hand_typed_date_serial(self):
         self.add()
         self.store.book.worksheet(MAIN).rows[1][COLUMNS.index("日期")] = 46382
@@ -1285,6 +1368,7 @@ class WebTest(unittest.TestCase):
 
     def test_approvals_over_http(self):
         self.assertEqual(self.call("/api/approvals")[0], 401)
+        self.assertEqual(self.call("/api/approvals/file")[0], 401)
         self.assertEqual(self.call("/api/approvals", {"decision": "approved", "items": []})[0], 401)
         self.call("/api/login", {"id": "tester", "password": "correct-horse"})
         self.assertEqual(self.call("/api/session")[1]["approve"], list("ABCDE"))
@@ -1300,8 +1384,13 @@ class WebTest(unittest.TestCase):
         self.assertEqual([self.call(f"/api/approvals?state=approved&{query}")[1]["counts"]["approved"] for query in
                           ("q=01a01", "q=99", "month=202701", "month=202612", "start=2026-12-26&end=2026-12-26", "account=A", "account=B")], [1, 0, 1, 0, 1, 1, 0])
         self.assertEqual(self.call("/api/approvals?state=deleted")[0], 400)
+        status, data = self.call("/api/approvals/file?start=202701&end=202701&accounts=A,B&valid=1")
+        self.assertEqual((status, data["name"], data["counts"]["approved"]), (200, "家庭申報結算_202701-202701_AB_20261227_120000.xlsx", 1))
+        self.assertEqual(base64.b64decode(data["file"])[:2], b"PK")
         self.call("/api/login", {"id": "bc", "password": "correct-horse"})  # 不能刪除,就不能核定
         self.assertEqual(self.call("/api/session")[1]["approve"], [])
+        status, data = self.call("/api/approvals/file?start=202701")  # 下載不需要核定權限,也不受帳別範圍限制
+        self.assertEqual((status, data["name"], data["counts"]["approved"]), (200, "家庭申報結算_202701-202701_ABCDE_20261227_120000.xlsx", 1))
         self.assertEqual(self.call("/api/approvals/options", {"ids": [row["record_id"]]})[0], 404)
 
     def test_scopes_over_http(self):
