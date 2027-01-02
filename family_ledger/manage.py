@@ -41,7 +41,7 @@ def check_users(cfg):
 def run(cfg):
     users = open_users(cfg)
     if not users.load()[0]:
-        sys.exit("權限表沒有可以登入的帳號,請執行 python manage.py check-users 查看原因")
+        sys.exit("權限表沒有可以登入的帳號,請執行 .venv\\Scripts\\python manage.py check-users 查看原因")
     app = make_app(cfg, Auth(users, cfg.idle_seconds), Ledger(open_store(cfg), cfg.data_dir / "drafts"))
     server = make_server(cfg, app)
     print(f"已啟動:http://localhost:{cfg.port}  資料來源:{cfg.backend}  (Ctrl+C 結束)", flush=True)

@@ -1,0 +1,2 @@
+# .bat 在任何下載方式(含 ZIP)都用 CRLF;內容只用英數字,中文訊息由 Python 顯示
+*.bat text eol=crlf
