@@ -46,7 +46,7 @@ def run(cfg):
     server = make_server(cfg, app)
     print(f"已啟動:http://localhost:{cfg.port}  資料來源:{cfg.backend}  (Ctrl+C 結束)", flush=True)
     if cfg.public_host:
-        print(f"手機網址:https://{cfg.public_host}  (需要另外執行 ngrok http 127.0.0.1:{cfg.port})", flush=True)
+        print(f"手機網址:https://{cfg.public_host}  (需要另外執行 ngrok http 127.0.0.1:{cfg.port} --url https://{cfg.public_host})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
