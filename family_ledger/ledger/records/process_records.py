@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from ..rules.parse_speech import parse_header, parse_lines
-from ..rules.validate_fields import (ACCOUNTS, CHANGE_DAYS, COLUMNS, HEADER_FIELDS, LINE_FIELDS, PINNED_STORES, SEARCH_FIELDS, check_header, check_line, clean, compact,
+from ..rules.validate_fields import (ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, COLUMNS, HEADER_FIELDS, LINE_FIELDS, PINNED_STORES, SEARCH_FIELDS, check_header, check_line, clean, compact,
                                      key_of, store_name_error, valid_date)
 from ..storage.access_sheets import write_json
 from ..users.verify_users import ACTIONS
@@ -41,6 +41,11 @@ def _duplicate_message(hit, user):
 
 def _account_error(action, account):
     return f"你沒有帳別 {account or '(空白)'} 的{ACTIONS[action]}權限"
+
+
+def approval(stamp, deleted_by=None):
+    """核定狀態、核定人員、核定時戳。新增和修改後都是待核定,已核定的資料改過也要重新核定。"""
+    return dict(zip(APPROVAL_FIELDS, ("deleted", deleted_by, stamp) if deleted_by else ("pending", "pending", stamp)))
 
 
 def expired(row):
@@ -134,7 +139,7 @@ class Ledger:
         """固定店名在前,其餘依單據張數排序,同一張單只算一次;張數相同時,最近用過的在前。"""
         with self.lock:
             rows = [r for r in self.store.records()
-                    if r["狀態"] == "active" and r["店名"] and user.can("read", r["申報帳別"])]
+                    if r["申報狀態"] == "active" and r["店名"] and user.can("read", r["申報帳別"])]
         receipts, latest = {}, {}
         for r in rows:
             receipts.setdefault(r["店名"], set()).add(r["doc_id"] or r["record_id"])
@@ -183,7 +188,7 @@ class Ledger:
         header, header_errors, unknown = check_header(draft["header"], self._dictionary())
         if not draft["lines"]:
             header_errors.append("至少要有一筆單身")
-        active = {key_of(r): r for r in records if r["狀態"] == "active"}
+        active = {key_of(r): r for r in records if r["申報狀態"] == "active"}
         seen, rows = {}, []
         for number, line in enumerate(draft["lines"], start=1):
             fields, errors = check_line(line)
@@ -220,8 +225,9 @@ class Ledger:
                 if token != result["token"]:
                     raise AppError(409, "內容和預覽時不同,請重新預覽。沒有寫入任何資料")
                 stamp = now()
-                written = [{**r["row"], "record_id": uuid.uuid4().hex, "doc_id": draft_id, "狀態": "active",
-                            "建檔人員": user.id, "建檔時戳": stamp, "異動人員": "", "異動時戳": ""}
+                written = [{**r["row"], "record_id": uuid.uuid4().hex, "doc_id": draft_id, "申報狀態": "active",
+                            "建檔人員": user.id, "建檔時戳": stamp, "異動人員": "", "異動時戳": "",
+                            **approval(stamp)}
                            for r in result["rows"]]
                 self.store.append_records(written)
             self._draft_path(draft_id).unlink(missing_ok=True)
@@ -237,21 +243,21 @@ class Ledger:
         if start and end and start > end:
             raise AppError(400, "開始日期不能晚於結束日期")
         with self.lock:
-            rows = [r for r in self.store.records() if r["狀態"] in ("active", "deleted")]
-        active = [r for r in rows if r["狀態"] == "active"]
+            rows = [r for r in self.store.records() if r["申報狀態"] in ("active", "deleted")]
+        active = [r for r in rows if r["申報狀態"] == "active"]
         sizes = Counter(r["doc_id"] for r in active if r["doc_id"])
         # 同一張單有任何一列不能修改,就不提供「套用到整張單」
         locked = {r["doc_id"] for r in active if not can_change(user, "mod", r)}
         rows = [r for r in rows if user.can("read", r["申報帳別"])]
         # 以下都不受日期和文字條件影響,按鈕才不會隨查詢結果變動
         dates = [r["日期"] for r in rows if valid_date(r["日期"])]  # 列表會顯示已刪除的列,所以也算在內
-        latest = max((r["日期"] for r in rows if r["狀態"] == "active" and valid_date(r["日期"])), default="")
+        latest = max((r["日期"] for r in rows if r["申報狀態"] == "active" and valid_date(r["日期"])), default="")
         if start or end:  # 日期填錯的列無法判斷,只在不限日期時顯示
             rows = [r for r in rows if valid_date(r["日期"]) and (start or r["日期"]) <= r["日期"] <= (end or r["日期"])]
         if "deleted" in hide:
-            rows = [r for r in rows if r["狀態"] == "active"]
+            rows = [r for r in rows if r["申報狀態"] == "active"]
         if "readonly" in hide:  # 有效但不能修改也不能刪除的列;已刪除的列由上面的條件決定
-            rows = [r for r in rows if r["狀態"] != "active" or can_change(user, "mod", r) or can_change(user, "del", r)]
+            rows = [r for r in rows if r["申報狀態"] != "active" or can_change(user, "mod", r) or can_change(user, "del", r)]
         if accounts:
             rows = [r for r in rows if r["申報帳別"] in accounts]
         # 逐欄比對,避免相鄰欄位接在一起時誤中;空格隔開的詞必須全部符合
@@ -259,18 +265,18 @@ class Ledger:
             rows = [r for r in rows if any(compact(word) in compact(r[c]) for c in SEARCH_FIELDS)]
         rows.sort(key=lambda r: (r["日期"], r["建檔時戳"]), reverse=True)
         def shown(r):  # 已刪除的列只供查看
-            live = r["狀態"] == "active"
+            live = r["申報狀態"] == "active"
             return {**r, "version": digest(r), "deleted": not live, "expired": live and expired(r),
                     "can_mod": live and can_change(user, "mod", r), "can_del": live and can_change(user, "del", r),
                     "siblings": max(sizes[r["doc_id"]] - 1, 0) if live and r["doc_id"] not in locked else 0}
-        return {"total": len(rows), "deleted": sum(r["狀態"] == "deleted" for r in rows),
+        return {"total": len(rows), "deleted": sum(r["申報狀態"] == "deleted" for r in rows),
                 "latest_month": latest[:7],
                 "first_date": min(dates, default=""), "last_date": max(dates, default=""),
                 "rows": [shown(r) for r in rows[:limit]]}
 
     def _conflicts(self, user, records, changes, record_id):
         """以全部變更完成後的樣子比對,才抓得到同一張單各列之間的重複。"""
-        after = {r["record_id"]: r for r in records if r["狀態"] == "active"}
+        after = {r["record_id"]: r for r in records if r["申報狀態"] == "active"}
         after.update({new["record_id"]: new for _, new in changes})
         errors = []
         for _, new in changes:
@@ -290,7 +296,7 @@ class Ledger:
         needed = "del" if action == "delete" else "mod"
         if not has_right(user, needed, old):
             raise AppError(403, _account_error(needed, old["申報帳別"]) + ",也不是這一筆的申報者或建檔人員")
-        if old["狀態"] != "active":
+        if old["申報狀態"] != "active":
             raise AppError(409, "這一筆已經刪除,不能再修改或刪除")
         if expired(old):
             raise AppError(409, f"這一筆的消費日期已超過 {CHANGE_DAYS} 日,無法異動")
@@ -298,7 +304,7 @@ class Ledger:
             raise AppError(409, "這一筆剛被別人改過,請重新整理後再操作。沒有做任何變更")
         errors, unknown, notices = [], None, []
         if action == "delete":
-            new = {**old, "狀態": "deleted"}
+            new = {**old, "申報狀態": "deleted"}
             changes = [(old, new)]
         elif action == "update" and isinstance(fields, dict):
             header, errors, unknown = check_header(fields, self._dictionary())
@@ -311,7 +317,7 @@ class Ledger:
             new = {**old, **header, **line}
             # doc_id 空白的列(例如手動加入的)不能視為同一張單
             siblings = [r for r in records if old["doc_id"] and r["doc_id"] == old["doc_id"]
-                        and r["狀態"] == "active" and r["record_id"] != record_id]
+                        and r["申報狀態"] == "active" and r["record_id"] != record_id]
             locked = any(not can_change(user, "mod", r) for r in siblings)
             if whole and locked:
                 raise AppError(403, "同一張單有你不能修改的資料,不能整張單一起改。沒有做任何變更")
@@ -328,7 +334,7 @@ class Ledger:
                                               "要一起改,請返回並勾選同時套用")
         else:
             raise AppError(400, "作業只能是修改或刪除")
-        shown = BUSINESS + ["狀態"]
+        shown = BUSINESS + ["申報狀態"]
         others = [{"number": a["項次"], "item": a["品項或說明"],
                    "fields": [{"name": f, "old": a[f], "new": b[f]} for f in HEADER_FIELDS if a[f] != b[f]]}
                   for a, b in changes if a["record_id"] != record_id]
@@ -351,7 +357,8 @@ class Ledger:
             if token != preview["token"]:
                 raise AppError(409, "內容和預覽時不同,請重新預覽。沒有做任何變更")
             stamp = now()
-            changes = [(old, {**new, "異動人員": user.id, "異動時戳": stamp}) for old, new in changes]
+            audit = {"異動人員": user.id, "異動時戳": stamp, **approval(stamp, user.id if action == "delete" else None)}
+            changes = [(old, {**new, **audit}) for old, new in changes]
             self.store.replace_records([new for _, new in changes])
             verb = "修改" if action == "update" else "刪除"
             first = changes[0][1]

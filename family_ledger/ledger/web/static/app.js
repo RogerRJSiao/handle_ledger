@@ -356,7 +356,7 @@ $("confirm").onclick = async () => {
     $("confirm").disabled = error.status < 500; // 只有連線或系統錯誤才允許直接重試
   }
 };
-const LABELS = { 申報號碼: "號碼", 申報帳別: "帳別", 日期: "消費日期", 建檔人員: "建檔記錄", 異動人員: "異動記錄" }; // 只改網頁顯示,Google Sheet 的欄位名稱不變
+const LABELS = { 申報號碼: "號碼", 申報帳別: "帳別", 日期: "消費日期", 建檔人員: "建檔記錄", 異動人員: "異動記錄", 核定時戳: "核定記錄" }; // 只改網頁顯示,Google Sheet 的欄位名稱不變
 const labelOf = (field) => LABELS[field] ?? field;
 const LINE_COLUMNS = ["品項或說明", "數量", "計價單位", "折價", "金額", "申報帳別"];
 const NUMERIC = ["數量", "折價", "金額"];
@@ -428,20 +428,27 @@ async function loadRecords() {
   const isPerson = (c) => c === "建檔人員" || c === "異動人員";
   const personCell = (who, when, none) => (who || when
     ? el("td", { className: "person log" }, el("b", { textContent: who }), el("small", { textContent: when })) : cell(none, "untouched log"));
-  const fields = ["日期", "店名", "申報號碼", "申報者", ...LINE_COLUMNS, "建檔人員", "異動人員"];
+  // 核定記錄:第一行是狀態標籤,待核定和已刪除以外的狀態加上核定人員;第二行是時戳
+  const STATES = { pending: "待核定", approved: "已核定", deleted: "已刪除" };
+  const approvalCell = (row) => {
+    const state = row["核定狀態"], who = state === "pending" || state === "deleted" ? "" : row["核定人員"];
+    const badge = el("span", { className: `badge state ${state in STATES ? state : "other"}`, textContent: STATES[state] ?? state });
+    return el("td", { className: "person approval" }, el("b", {}, ...(state ? [badge] : []), who), el("small", { textContent: row["核定時戳"] }));
+  };
+  const fields = ["日期", "店名", "申報號碼", "申報者", ...LINE_COLUMNS, "建檔人員", "異動人員", "核定時戳"];
   const helpBadge = (title, dialog) => {
     const button = el("button", { type: "button", className: "why", textContent: "?", title, ariaLabel: title });
     button.setAttribute("aria-label", title); button.onclick = () => $(dialog).showModal();
     return button;
   };
   const columns = [{ label: "是否異動", cls: "log", extra: helpBadge("無法異動的原因", "why") },
-    ...fields.map((c) => ({ label: labelOf(c), extra: c === "申報號碼" ? helpBadge("號碼的說明", "receipt-info") : null, cls: NUMERIC.includes(c) ? "num" : isPerson(c) ? "log" : "" }))];
+    ...fields.map((c) => ({ label: labelOf(c), extra: c === "申報號碼" ? helpBadge("號碼的說明", "receipt-info") : null, cls: NUMERIC.includes(c) ? "num" : isPerson(c) ? "log" : c === "核定時戳" ? "approval" : "" }))];
   $("records").replaceChildren(rows.length ? table(columns, rows.map((row) => {
     const edit = el("button", { type: "button", className: "mod", textContent: "修改" });
     const drop = el("button", { type: "button", className: "del", textContent: "刪除" });
     edit.onclick = () => openEdit(row);
     drop.onclick = () => previewChange(row, "delete", {}).catch((e) => notify(e.message));
-    return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...fields.map((c) => isPerson(c) ? personCell(row[c], row[c.replace("人員", "時戳")], c === "異動人員" ? "(無刪修紀錄)" : "") : cell(row[c],
+    return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...fields.map((c) => isPerson(c) ? personCell(row[c], row[c.replace("人員", "時戳")], c === "異動人員" ? "(無刪修紀錄)" : "") : c === "核定時戳" ? approvalCell(row) : cell(row[c],
       (NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "") + (strong.includes(c) ? " strong" : ""))));
   })) : el("p", { className: "muted", textContent: "沒有符合的資料" }));
 }

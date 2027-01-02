@@ -78,6 +78,11 @@ td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
 tr.bad td { background:var(--bad-bg); } tr.changed td { background:var(--warn-bg); } tr.gone td { color:#c3cbc9; background:var(--bg); }
 /* 是否異動、建檔記錄、異動記錄:標題深藍,內容淺復古藍 */
 th.log,#rights thead th { background:#1f3b63; } td.log { background:#d5e3ea; } tr.gone td.log { background:#e3ecf0; color:#b2bfc5; }
+/* 核定記錄:標題鉻黃配深色字,內容淺黃 */
+th.approval { background:#f6b500; color:#33270a; } td.approval { background:#fff0c2; } tr.gone td.approval { background:#fff9e6; color:#cdc0a0; }
+.state { margin-right:.35rem; padding:0 .45rem; font-size:.8rem; line-height:1.5; background:#e6e9ea; border-color:#a9b2b5; color:#3a4448; }
+.state.pending { background:#fff; border-color:#b98500; color:#7a5600; } .state.approved { background:#1c6b34; border-color:#1c6b34; color:#fff; }
+tr.gone .state { background:none; border-color:currentColor; color:inherit; }
 dialog { border:1px solid var(--line); border-radius:10px; padding:0 1.25rem 1.25rem; width:min(64rem,94vw); max-height:90vh; overflow:auto; color:var(--ink); }
 #edit { width:min(68rem,94vw); }
 /* 修改視窗和新增頁一樣分成單頭、單身上下兩區,單身沒有序號和移除按鈕 */

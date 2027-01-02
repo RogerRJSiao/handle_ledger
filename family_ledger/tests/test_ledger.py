@@ -157,7 +157,7 @@ class LedgerTests:
         self.assertEqual([r["項次"] for r in rows], [1, 2])
         for r in rows:
             self.assertEqual((r["店名"], r["申報號碼"], r["日期"], r["申報者"]), ("小七", "Y0372", "2026-12-26", "brown"))
-            self.assertEqual((r["狀態"], r["建檔人員"], r["異動人員"], r["異動時戳"]), ("active", "tester", "", ""))
+            self.assertEqual((r["申報狀態"], r["建檔人員"], r["異動人員"], r["異動時戳"]), ("active", "tester", "", ""))
             self.assertTrue(r["建檔時戳"])
         self.assertEqual(rows[0]["doc_id"], rows[1]["doc_id"])
         self.assertEqual(self.ledger.drafts(full("tester")), [])
@@ -333,14 +333,34 @@ class LedgerTests:
         row = self.ledger.search(full("tester"))["rows"][0]
         self.change(row, "delete")
         saved = self.store.records()[0]
-        self.assertEqual((saved["狀態"], saved["異動人員"], saved["金額"]), ("deleted", "editor", 180))
+        self.assertEqual((saved["申報狀態"], saved["異動人員"], saved["金額"]), ("deleted", "editor", 180))
         found = self.ledger.search(full("tester"))
         self.assertEqual((found["total"], found["deleted"]), (1, 1))  # 仍然看得到,但不能再操作
         self.assertEqual([found["rows"][0][k] for k in ("deleted", "can_mod", "can_del", "siblings")], [True, False, False, 0])
         self.assertEqual(self.ledger.search(limited("bc", "BC", "BC"))["total"], 0)  # 查詢範圍仍然有效
         self.fails(409, self.ledger.preview_change, full("editor"), row["record_id"], "delete", {}, row["version"])
         self.add()  # 刪除後可以重新登錄
-        self.assertEqual([r["狀態"] for r in self.store.records()], ["deleted", "active"])
+        self.assertEqual([r["申報狀態"] for r in self.store.records()], ["deleted", "active"])
+
+    def test_approval_fields(self):
+        approval = lambda: [[r[c] for c in APPROVAL_FIELDS] for r in self.store.records()]
+        at = lambda stamp: mock.patch("ledger.records.process_records.now", return_value=stamp)
+        row = lambda: next(r for r in self.ledger.search(full("tester"))["rows"] if r["項次"] == 1)
+        with at("2026-12-27 08:00:00"):
+            self.add(lines=[LINE, {**LINE, "item": "麵包"}])
+        self.assertEqual(approval(), [["pending", "pending", "2026-12-27 08:00:00"]] * 2)
+        approved = {**self.store.records()[0], **dict(zip(APPROVAL_FIELDS, ["approved", "brown", "2026-12-27 08:30:00"]))}
+        self.store.replace_records([approved])
+        with at("2026-12-27 09:00:00"):  # 只改一筆,同一張單的另一筆不變;已核定的要重新核定
+            self.change(row(), "update", self.fields(amount="200"))
+        self.assertEqual(approval(), [["pending", "pending", "2026-12-27 09:00:00"], ["pending", "pending", "2026-12-27 08:00:00"]])
+        with at("2026-12-27 10:00:00"):  # 整張單一起改
+            self.change(row(), "update", self.fields(amount="200", receipt="0999"), whole=True)
+        self.assertEqual(approval(), [["pending", "pending", "2026-12-27 10:00:00"]] * 2)
+        with at("2026-12-27 11:00:00"):
+            self.change(row(), "delete")
+        self.assertEqual(approval(), [["deleted", "editor", "2026-12-27 11:00:00"], ["pending", "pending", "2026-12-27 10:00:00"]])
+        self.assertEqual([r["異動時戳"] for r in self.store.records()], ["2026-12-27 11:00:00", "2026-12-27 10:00:00"])
 
     def test_date_range(self):
         for n, day in enumerate(("2026-11-26", "2026-11-27", "2026-12-26", "2027-01-01")):
@@ -549,7 +569,7 @@ class LedgerTests:
             token = self.ledger.preview_change(user, *args)["token"]
         self.ledger.commit_change(user, *args, token)
         saved = self.store.records()[0]
-        self.assertEqual((saved["狀態"], saved["異動人員"]), ("deleted", "dina"))
+        self.assertEqual((saved["申報狀態"], saved["異動人員"]), ("deleted", "dina"))
 
     def test_claimant_and_creator_can_modify(self):
         self.add(user="dina")  # 申報者 brown、建檔人員 dina、帳別 A
@@ -642,22 +662,12 @@ class GoogleLedgerTest(LedgerTests, unittest.TestCase):
         with self.assertRaises(StoreError):
             self.ledger.preview_draft(full("tester"), self.save())
 
-    def test_approval_columns_are_never_written(self):
-        self.assertEqual(COLUMNS[-3:], APPROVAL_FIELDS)
-        self.add()
-        rows = self.store.book.worksheet(MAIN).rows
-        self.assertEqual(len(rows[1]), len(COLUMNS) - 3)
-        approval = ["已核定", "brown", 46389.5]  # 人工輸入的時間,Google 回傳數字
-        rows[1] += approval
-        for action, fields in (("update", self.fields(amount="200")), ("delete", {})):
-            self.change(self.ledger.search(full("tester"))["rows"][0], action, fields)
-            self.assertEqual(rows[1][-3:], approval)
-        self.assertEqual([rows[1][COLUMNS.index(c)] for c in ("金額", "狀態")], [200, "deleted"])
-
     def test_hand_typed_date_serial(self):
         self.add()
         self.store.book.worksheet(MAIN).rows[1][COLUMNS.index("日期")] = 46382
         self.assertEqual(self.store.records()[0]["日期"], "2026-12-26")
+        self.store.book.worksheet(MAIN).rows[1][COLUMNS.index("核定時戳")] = 46389.3959375  # 人工核定時輸入的時間
+        self.assertEqual(self.ledger.search(full("tester"))["rows"][0]["核定時戳"], "2027-01-02 09:30:09")
 
 
 class UsersTest(unittest.TestCase):
