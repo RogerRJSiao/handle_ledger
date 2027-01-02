@@ -42,6 +42,6 @@ def load_config(env_file=ROOT / ".env") -> Config:
         raise SystemExit("PUBLIC_HOST 只填一個網址,例如 example.ngrok-free.dev")
     if cfg.backend not in ("local", "google"):
         raise SystemExit("BACKEND 只能是 local 或 google")
-    if cfg.backend == "google" and not (cfg.sheet_id and cfg.credentials):
-        raise SystemExit("BACKEND=google 時,必須設定 SHEET_ID_LEDGER_RAW 和 GOOGLE_APPLICATION_CREDENTIALS")
+    if cfg.backend == "google" and not (cfg.users_sheet_id and cfg.sheet_id and cfg.credentials):
+        raise SystemExit("BACKEND=google 時,必須設定 SHEET_ID_USERS_CONFIG、SHEET_ID_LEDGER_RAW 和 GOOGLE_APPLICATION_CREDENTIALS")
     return cfg
