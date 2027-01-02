@@ -32,8 +32,9 @@ function notify(text) { $("notice").textContent = text; $("notice").hidden = !te
 function showLogin(message = "") {
   clearTimeout(idleTimer); clearTimeout(saveTimer); stopVoice();
   document.querySelectorAll("dialog[open]").forEach((d) => d.close());
-  $("main").hidden = true; $("login").hidden = false;
+  $("main").hidden = true; $("login").hidden = false; document.title = "家庭記帳平台";
   topStores = []; $("search").reset(); $("months").replaceChildren(); markRange("0"); keepAllStates(); $("records").replaceChildren(); $("count").textContent = ""; // 下一位登入者的範圍可能不同
+  resetAudit();
   $("login-error").textContent = message;
 }
 async function start() {
@@ -44,7 +45,8 @@ async function start() {
   pickedAccounts = []; showAccounts();
   $("tab-new").hidden = !canAdd; $("tab-records").hidden = !canRead.length;
   $("mode").hidden = options.backend !== "local";
-  watchIdle(); newDraft(); showTab(canAdd ? "new" : "records");
+  $("switch").hidden = !options.approve.length;
+  watchIdle(); newDraft(); activeTab = canAdd ? "new" : "records"; showMode(false);
   if (canAdd) { loadTopStores(); await listDrafts(); }
   else if (canRead.length) await loadRecords().catch((e) => notify(e.message));
   else notify("這個帳號沒有任何帳別的權限,請聯絡管理者");
@@ -59,7 +61,7 @@ function rightsTable() {
   return el("table", {},
     el("caption", { textContent: "目前可使用的帳別" }),
     el("thead", {}, el("tr", {}, ...["功能權限", ...options.all_accounts, "本人的資料"].map((t) => el("th", { scope: "col", textContent: t })))),
-    el("tbody", {}, row("查詢", "read", canRead, null), row("新增", "add", add, null), row("修改", "mod", mod, own), row("刪除", "del", del, own)));
+    el("tbody", {}, row("查詢", "read", canRead, null), row("新增", "add", add, null), row("修改", "mod", mod, own), row("刪除", "del", del, own), row("核定", "approve", options.approve, null)));
 }
 function showRights(open) { $("rights").hidden = !open; $("who").setAttribute("aria-expanded", open); }
 $("who").onclick = () => showRights($("rights").hidden);
@@ -412,6 +414,28 @@ $("store").querySelector("form").onsubmit = async (event) => {
 };
 
 // ---- 查詢、修改、刪除 ----
+// 查詢列表和審核清單共用的欄位。人員欄位在同一格內附上時戳:第一行人員,第二行時戳
+const RECORD_FIELDS = ["日期", "店名", "申報號碼", "申報者", ...LINE_COLUMNS, "建檔人員", "異動人員", "核定時戳"];
+const STRONG = ["日期", "店名", "申報號碼", "品項或說明", "金額"];
+const STATES = { pending: "待核定", approved: "已核定", rejected: "已退件", deleted: "已刪除" };
+const BADGES = { ...STATES, rejected: "已退", deleted: "已刪" }; // 列表標籤用的短名稱;已核定的改寫認列碼
+const isPerson = (c) => c === "建檔人員" || c === "異動人員";
+const personCell = (who, when, none) => (who || when
+  ? el("td", { className: "person log" }, el("b", { textContent: who }), el("small", { textContent: when })) : cell(none, "untouched log"));
+function approvalCell(row) { // 第一行是狀態標籤,待核定和已刪除以外的狀態加上核定人員;第二行是時戳。已核定的在認列碼前面標註月結年月
+  const state = row["核定狀態"], who = state === "pending" || state === "deleted" ? "" : row["核定人員"];
+  const badge = el("span", { className: `badge state ${state in STATES ? state : "other"}`, textContent: (state === "approved" && row.code) || (BADGES[state] ?? state) });
+  const month = state === "approved" && row.month ? [el("span", { className: "badge state month", textContent: row.month, title: "月結年月" })] : [];
+  return el("td", { className: "person approval" }, el("b", {}, ...month, ...(state ? [badge] : []), who), el("small", { textContent: row["核定時戳"] }));
+}
+// 審核清單的已核定資料有 category(例如 A10 食物品水):第一行是中分類標籤,底色依帳別;第二行是品項或說明
+const itemCell = (row) => el("td", { className: "wrap strong" }, el("span", { className: `badge cat cat-${row.category[0]}`, textContent: row.category }), el("div", { textContent: row["品項或說明"] }));
+const recordColumns = (extra = () => null) => RECORD_FIELDS.map((c) => ({
+  label: labelOf(c), extra: extra(c), cls: NUMERIC.includes(c) ? "num" : isPerson(c) ? "log" : c === "核定時戳" ? "approval" : "" }));
+const recordCells = (row) => RECORD_FIELDS.map((c) => (isPerson(c) ? personCell(row[c], row[c.replace("人員", "時戳")], c === "異動人員" ? "(無刪修紀錄)" : "")
+  : c === "核定時戳" ? approvalCell(row)
+  : c === "品項或說明" && row.category ? itemCell(row)
+  : cell(row[c], (NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "") + (STRONG.includes(c) ? " strong" : ""))));
 let searches = 0;
 async function loadRecords() {
   const turn = ++searches, { q, start, end } = $("search");
@@ -423,33 +447,19 @@ async function loadRecords() {
   showMonths(latest_month);
   const count = (total ? "依【消費日期】由新到舊排列，" : "") + `共 ${total} 筆` + (deleted ? ` (含已刪除 ${deleted} 筆)` : "");
   $("count").textContent = total > rows.length ? `${count},只顯示最新 ${rows.length} 筆,請用搜尋縮小範圍` : count;
-  // 人員欄位在同一格內附上時戳:第一行人員,第二行時戳
-  const strong = ["日期", "店名", "申報號碼", "品項或說明", "金額"];
-  const isPerson = (c) => c === "建檔人員" || c === "異動人員";
-  const personCell = (who, when, none) => (who || when
-    ? el("td", { className: "person log" }, el("b", { textContent: who }), el("small", { textContent: when })) : cell(none, "untouched log"));
-  // 核定記錄:第一行是狀態標籤,待核定和已刪除以外的狀態加上核定人員;第二行是時戳
-  const STATES = { pending: "待核定", approved: "已核定", deleted: "已刪除" };
-  const approvalCell = (row) => {
-    const state = row["核定狀態"], who = state === "pending" || state === "deleted" ? "" : row["核定人員"];
-    const badge = el("span", { className: `badge state ${state in STATES ? state : "other"}`, textContent: STATES[state] ?? state });
-    return el("td", { className: "person approval" }, el("b", {}, ...(state ? [badge] : []), who), el("small", { textContent: row["核定時戳"] }));
-  };
-  const fields = ["日期", "店名", "申報號碼", "申報者", ...LINE_COLUMNS, "建檔人員", "異動人員", "核定時戳"];
   const helpBadge = (title, dialog) => {
     const button = el("button", { type: "button", className: "why", textContent: "?", title, ariaLabel: title });
     button.setAttribute("aria-label", title); button.onclick = () => $(dialog).showModal();
     return button;
   };
   const columns = [{ label: "是否異動", cls: "log", extra: helpBadge("無法異動的原因", "why") },
-    ...fields.map((c) => ({ label: labelOf(c), extra: c === "申報號碼" ? helpBadge("號碼的說明", "receipt-info") : null, cls: NUMERIC.includes(c) ? "num" : isPerson(c) ? "log" : c === "核定時戳" ? "approval" : "" }))];
+    ...recordColumns((c) => (c === "申報號碼" ? helpBadge("號碼的說明", "receipt-info") : null))];
   $("records").replaceChildren(rows.length ? table(columns, rows.map((row) => {
     const edit = el("button", { type: "button", className: "mod", textContent: "修改" });
     const drop = el("button", { type: "button", className: "del", textContent: "刪除" });
     edit.onclick = () => openEdit(row);
     drop.onclick = () => previewChange(row, "delete", {}).catch((e) => notify(e.message));
-    return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...fields.map((c) => isPerson(c) ? personCell(row[c], row[c.replace("人員", "時戳")], c === "異動人員" ? "(無刪修紀錄)" : "") : c === "核定時戳" ? approvalCell(row) : cell(row[c],
-      (NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "") + (strong.includes(c) ? " strong" : ""))));
+    return el("tr", { className: row.deleted ? "gone" : "" }, el("td", { className: "log" }, ...(row.can_mod ? [edit, " "] : []), ...(row.can_del ? [drop] : []), row.deleted ? "已刪除" : row.expired ? "已無法異動" : row.can_mod || row.can_del ? "" : "僅供查詢"), ...recordCells(row));
   })) : el("p", { className: "muted", textContent: "沒有符合的資料" }));
 }
 let activeRange = "0"; // "30" 是最近 30 日、"202612" 是年月、"0" 是全部、null 是手動輸入的日期
@@ -555,8 +565,187 @@ async function previewChange(row, action, fields, whole = false) {
   show(preview);
 }
 
+// ---- 審核作業 ----
+const DECISIONS = { approved: { verb: "核定", button: "audit-approve", style: "primary" }, rejected: { verb: "退件", button: "audit-reject", style: "danger" } };
+let auditState = "pending", auditRows = [], audits = 0;
+const pickedRows = () => auditRows.filter((row) => row.box.checked);
+// 篩選條件:auditRange 和查詢頁的 activeRange 相同("0" 是全部、null 是手動輸入的日期);auditMonth、auditAccount 空白是全部
+let auditRange = "0", auditMonth = "", auditAccount = "";
+const AUDIT_RANGES = [["30", "最近30日"], ["60", "最近60日"], ["90", "最近90日"], ["0", "全部日期"]];
+function resetAudit() {
+  audits++; auditState = "pending"; auditRange = "0"; auditMonth = ""; auditAccount = ""; auditRows = []; $("audit-search").reset();
+  for (const id of ["audit-list", "audit-states", "audit-months", "audit-accounts", "audit-ranges"]) $(id).replaceChildren();
+}
+function auditFailed(error) { // 讀取失敗時把原因寫在清單的位置,才不會看起來像沒有資料
+  notify(error.message); auditRows = []; showPicked();
+  $("audit-list").replaceChildren(el("p", { className: "error", textContent: `讀取失敗：${error.message}` }));
+}
+function reloadAudit() { notify(""); loadAudit().catch(auditFailed); }
+function showChoices(id, hint, choices, current, pick) { // 一排快選按鈕;choices 是 [值, 文字]
+  $(id).replaceChildren(el("span", { className: "hint", textContent: hint }), ...choices.map(([value, label]) => {
+    const button = el("button", { type: "button", textContent: label, onclick: () => { pick(value); reloadAudit(); } });
+    button.setAttribute("aria-pressed", String(value === current));
+    return button;
+  }));
+}
+const showRanges = () => showChoices("audit-ranges", "日期區間快選：", AUDIT_RANGES, auditRange, (days) => {
+  auditRange = days;
+  $("audit-search").start.value = days === "0" ? "" : dayText(days - 1); $("audit-search").end.value = days === "0" ? "" : dayText(); // 含今天共 N 天
+});
+$("audit-search").onsubmit = (event) => { event.preventDefault(); reloadAudit(); };
+for (const name of ["start", "end"]) $("audit-search")[name].oninput = () => { auditRange = null; showRanges(); };
+async function loadAudit() {
+  const turn = ++audits, { q, start, end } = $("audit-search"), anyDay = auditRange === "0"; // 全部日期時不設限,欄位只顯示資料的起訖
+  const { counts, rows, months, first_date, last_date } = await api("approvals?" + new URLSearchParams({
+    state: auditState, q: q.value, start: anyDay ? "" : start.value, end: anyDay ? "" : end.value, month: auditMonth, account: auditAccount }));
+  if (turn !== audits) return; // 已經換成別的條件,不要用舊結果蓋掉
+  if (anyDay && auditRange === "0") { start.value = first_date; end.value = last_date; }
+  showRanges();
+  showChoices("audit-months", "月結年月快選：", [["", "全部"], ...months.map((m) => [m, m])], auditMonth, (month) => { auditMonth = month; });
+  if (!months.length) $("audit-months").append(el("span", { className: "hint", textContent: "核定後才會出現月份" }));
+  $("audit-accounts").hidden = options.approve.length < 2; // 一次只能核定一個帳別,所以單選;只有一個帳別時不需要篩選
+  showChoices("audit-accounts", "帳別快選：", [["", "全部"], ...options.approve.map((a) => [a, a])], auditAccount, (account) => { auditAccount = account; });
+  counts.all = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const name = auditState === "all" ? "可審核" : STATES[auditState];
+  showChoices("audit-states", "核定狀態：", ["all", ...Object.keys(STATES).filter((state) => state in counts)].map((state) => [state, `${STATES[state] ?? "全部"} ${counts[state]} 筆`]), auditState, (state) => { auditState = state; });
+  auditRows = rows.map((row, i) => ({ ...row, box: el("input", { type: "checkbox", ariaLabel: `選取 ${row["店名"]} ${row["品項或說明"]}`, onchange: () => pickRow(auditRows[i]) }) }));
+  const all = el("input", { type: "checkbox", id: "audit-all", ariaLabel: "全選" });
+  all.onchange = () => pickAll(all.checked);
+  $("audit-list").replaceChildren(rows.length ? table([{ label: "", extra: all, cls: "pick" }, ...recordColumns()],
+    auditRows.map((row) => el("tr", {}, el("td", { className: "pick" }, el("label", {}, row.box)), ...recordCells(row))))
+    : el("p", { className: "muted", textContent: q.value.trim() || !anyDay || auditMonth || auditAccount ? `沒有符合條件的${name}資料`
+      + (auditMonth && auditState === "pending" ? "。待核定的資料還沒有月結年月，請改看「已核定」" : "") : `沒有${name}的資料` }));
+  for (const state in DECISIONS) $(DECISIONS[state].button).hidden = state === auditState;
+  showPicked(counts[auditState] > rows.length ? `只顯示最新 ${rows.length} 筆，` : "");
+}
+const pickedText = (rows) => `已選 ${rows.length} 筆，合計 ${rows.reduce((sum, row) => sum + (Number(row["金額"]) || 0), 0).toLocaleString()} 元`;
+// 認列碼包含帳別,所以能核定的清單一次只能選同一個帳別。勾到別的帳別時不勾選,並在表格正上方說明原因
+const canApprove = () => !$("audit-approve").hidden;
+const otherAccount = (row, picked) => canApprove() && Boolean(picked) && row["申報帳別"] !== picked["申報帳別"];
+function pickRow(row) {
+  const picked = pickedRows().find((other) => other !== row);
+  if (!row.box.checked || !otherAccount(row, picked)) return showPicked();
+  row.box.checked = false;
+  const [mine, now] = [row["申報帳別"], picked["申報帳別"]];
+  showPicked("", `「${row["品項或說明"]}」是帳別 ${mine}，不能和已勾選的帳別 ${now} 一起核定。請先核定帳別 ${now}，或取消勾選後再選帳別 ${mine}。`);
+}
+function pickAll(checked) { // 已經勾了一筆時,全選只選和它相同帳別的
+  const picked = pickedRows()[0], accounts = [...new Set(auditRows.map((row) => row["申報帳別"]))].sort();
+  const blocked = checked && !picked && canApprove() && accounts.length > 1;
+  for (const row of auditRows) row.box.checked = checked && !blocked && !otherAccount(row, picked);
+  showPicked("", blocked ? `不能全選，因為清單裡有不同的帳別（${accounts.join("、")}），要分開核定。請先勾選一筆，再按全選，就會選取同帳別的資料。` : "");
+}
+function showPicked(note = "", error = "") {
+  const rows = pickedRows();
+  for (const row of auditRows) row.box.closest("tr")?.classList.toggle("other", otherAccount(row, rows[0]));
+  $("audit-picked").textContent = note + pickedText(rows);
+  for (const [state, { button, verb }] of Object.entries(DECISIONS)) { // 看全部時可能選到已經是該狀態的資料,要先取消勾選
+    const done = rows.filter((row) => row["核定狀態"] === state).length;
+    $(button).disabled = !rows.length || done > 0;
+    if (done) $("audit-picked").textContent += `。其中 ${done} 筆${STATES[state]}，不能再${verb}`;
+  }
+  $("audit-note").classList.toggle("shown", rows.length > 1 && canApprove() && !error); // 選兩筆以上、而且能核定時才提醒
+  $("audit-error").textContent = error;
+  const all = $("audit-all");
+  if (all) { all.checked = rows.length > 0 && rows.length === auditRows.filter((row) => !otherAccount(row, rows[0])).length; all.indeterminate = rows.length > 0 && !all.checked; }
+}
+async function confirmAudit(decision) {
+  const rows = pickedRows(), { verb, style } = DECISIONS[decision];
+  const send = async (body) => {
+    try { return await api("approvals", { decision, ...body }); }
+    finally { await loadAudit().catch(() => {}); } // 失敗時也重新讀取,別人可能剛改過
+  };
+  if (decision === "approved") return confirmSettle(rows, send, { title: `${verb}前確認`, button: `確定，${verb} ${rows.length} 筆`, style });
+  const columns = ["日期", "店名", "申報號碼", "申報者", "品項或說明", "金額", "申報帳別"];
+  notify("");
+  review({
+    title: `${verb}前確認`, ok: true, error: "", style, button: `確定，${verb} ${rows.length} 筆`,
+    body: [el("p", { textContent: pickedText(rows) }),
+      el("div", { className: "scroll" }, table(columns.map((c) => ({ label: labelOf(c), cls: NUMERIC.includes(c) ? "num" : "" })),
+        rows.map((row) => el("tr", {}, ...columns.map((c) => cell(row[c], NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : ""))))))],
+    action: () => send({ items: rows.map(({ record_id, version }) => ({ record_id, version })) }),
+  });
+}
+// 核定要先填結算資料:月結年月和認列碼整批共用,中分類和認列說明每筆各自填
+async function confirmSettle(rows, send, dialog) {
+  const load = (month) => api("approvals/options", { ids: rows.map((row) => row.record_id), month });
+  let { month, codes, error, categories, settled } = await load(""), loads = 0;
+  const monthInput = el("input", { id: "settle-month", value: month, maxLength: 6, inputMode: "numeric", autocomplete: "off" });
+  // 認列碼預先填入建議取號,可以改;codes 是目前的建議取號 {帳別: 認列碼},同一批只會有一個帳別
+  const account = rows[0]["申報帳別"], codeHint = el("span", { className: "muted" });
+  const codeInput = el("input", { className: "settle-code", maxLength: 5, autocomplete: "off", spellcheck: false, oninput: check });
+  const code = () => codeInput.value.normalize("NFKC").trim().toUpperCase();
+  const inputs = rows.map((row) => ({
+    row, category: el("select", { ariaLabel: `${row["品項或說明"]} 的中分類`, onchange: check }),
+    note: el("input", { value: settled[row.record_id]?.note || "無", maxLength: 100, placeholder: "無", onfocus: (e) => e.target.select(), ariaLabel: `${row["品項或說明"]} 的認列說明` }) }));
+  const monthOk = () => /^20\d\d(0[1-9]|1[0-2])$/.test(monthInput.value.trim());
+  function check() {
+    const mm = monthInput.value.trim().slice(4);
+    const codeOk = new RegExp(`^${mm}${account}(0[1-9]|[1-9]\\d)$`).test(code());
+    $("review-error").textContent = codeOk ? "" : monthOk() && codeInput.value && !codeInput.readOnly ? `認列碼要是 ${mm}${account} 加流水號 2 碼，例如 ${mm}${account}01` : error;
+    $("confirm").disabled = !monthOk() || !codeOk || inputs.some(({ category }) => !category.value);
+  }
+  function suggest(loading = false) { // 月份改變時認列碼的月別也要跟著換,所以重新填入建議取號
+    codeInput.value = codes[account] ?? ""; codeInput.readOnly = loading;
+    codeHint.textContent = `(建議取號：${codes[account] ?? (loading ? "…" : "無")})`;
+    check();
+  }
+  function fill() { // 已停用的中分類不列出,所以月份改變時要重新產生選項
+    const at = monthInput.value.trim();
+    for (const { row, category } of inputs) {
+      const keep = category.value || settled[row.record_id]?.category;
+      const usable = categories.filter((c) => c.code[0] === row["申報帳別"] && c.start <= at && at <= (c.end || "999999"));
+      category.replaceChildren(el("option", { value: "", textContent: "請選擇" }), ...usable.map((c) => el("option", { value: c.code, textContent: `${c.code} ${c.name}` })));
+      category.value = usable.some((c) => c.code === keep) ? keep : "";
+    }
+  }
+  monthInput.oninput = async () => {
+    const turn = ++loads;
+    codes = {}; error = ""; suggest(true); // 新的建議取號回來之前不能送出
+    if (!monthOk()) return; // 還沒打完時不動中分類,才不會清掉已選的
+    fill();
+    try {
+      const fresh = await load(monthInput.value.trim());
+      if (turn === loads) ({ codes, error } = fresh);
+    } catch (problem) { if (turn === loads) error = problem.message; }
+    if (turn === loads) suggest();
+  };
+  const columns = ["品項或說明", "金額", "申報帳別"], rest = ["日期", "店名", "申報號碼", "申報者"];
+  const plain = (row) => (c) => cell(row[c], NUMERIC.includes(c) ? "num" : c === "品項或說明" ? "wrap" : "");
+  const heads = (list) => list.map((c) => ({ label: labelOf(c), cls: NUMERIC.includes(c) ? "num" : "" }));
+  review({
+    ...dialog, ok: false, error: "",
+    body: [el("p", { textContent: pickedText(rows) }),
+      el("div", { className: "settle-top" }, el("label", { textContent: "月結年月" }, monthInput),
+        el("span", { className: "settle-field" }, el("label", { textContent: "認列碼" }, codeInput), codeHint)),
+      el("div", { className: "scroll settle" }, table([...heads(columns), { label: "中分類" }, { label: "認列說明" }, ...heads(rest)],
+        inputs.map(({ row, category, note }) => el("tr", {}, ...columns.map(plain(row)), el("td", {}, category), el("td", {}, note), ...rest.map(plain(row))))))],
+    action: () => send({ month: monthInput.value.trim(), codes: { [account]: code() }, suggested: codes, items: inputs.map(({ row, category, note }) => ({ record_id: row.record_id, version: row.version, category: category.value, note: note.value })) }),
+  });
+  fill(); suggest();
+}
+for (const decision in DECISIONS) $(DECISIONS[decision].button).onclick = () => confirmAudit(decision).catch((e) => notify(e.message));
+
 // ---- 分頁與對話框 ----
+let activeTab = "new", reviewing = false;
+function showMode(review) { // 登錄作業和審核作業共用同一個登入,切換回來時停在原本的分頁
+  reviewing = review;
+  $("title").textContent = document.title = "家庭記帳平台-" + (review ? "審核作業" : "登錄作業");
+  $("switch").replaceChildren("⇄ ", el("span", { textContent: "切換到" }), review ? "登錄作業" : "審核作業"); // 手機上省略「切換到」
+  $("main").classList.toggle("reviewing", review); $("tabs").hidden = review; $("view-review").hidden = !review;
+  if (review) $("view-new").hidden = $("view-records").hidden = true;
+  else showTab(activeTab);
+}
+$("switch").onclick = async () => {
+  stopVoice(); notify(""); showMode(!reviewing); resetAudit();
+  try {
+    await flush();
+    if (reviewing) await loadAudit().catch(auditFailed);
+    else if (activeTab === "records") await loadRecords(); // 核定記錄可能剛變動
+  } catch (error) { notify(error.message); }
+};
 function showTab(name) {
+  activeTab = name;
   for (const tab of ["new", "records"]) {
     $("view-" + tab).hidden = tab !== name; $("tab-" + tab).setAttribute("aria-pressed", String(tab === name));
   }

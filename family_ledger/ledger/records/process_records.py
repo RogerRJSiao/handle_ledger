@@ -1,35 +1,22 @@
-"""作業流程:草稿 → 預覽比對 → 寫入,以及修改(可將單頭套用到整張單)與軟性刪除。"""
-import hashlib
+"""登錄作業:草稿 → 預覽比對 → 寫入,以及修改(可將單頭套用到整張單)與軟性刪除。審核作業在 process_approvals.py。"""
 import json
 import re
 import threading
 import uuid
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 
 from ..rules.parse_speech import parse_header, parse_lines
 from ..rules.validate_fields import (ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, COLUMNS, HEADER_FIELDS, LINE_FIELDS, PINNED_STORES, SEARCH_FIELDS, check_header, check_line, clean, compact,
                                      key_of, store_name_error, valid_date)
-from ..storage.access_sheets import write_json
+from ..storage.access_sheets import StoreError, write_json
 from ..users.verify_users import ACTIONS
+from . import common
+from .common import AppError, check_range, digest
+from .process_approvals import Approvals
 
-TAIPEI = timezone(timedelta(hours=8))
 BUSINESS = HEADER_FIELDS + LINE_FIELDS
-
-
-class AppError(Exception):
-    def __init__(self, status, message, **details):
-        super().__init__(message)
-        self.status, self.message, self.details = status, message, details
-
-
-def now():
-    return datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def digest(*parts):
-    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def _duplicate_message(hit, user):
@@ -50,7 +37,7 @@ def approval(stamp, deleted_by=None):
 
 def expired(row):
     """消費日期超過 CHANGE_DAYS 日(剛好滿的那天還可以)。日期填錯的列無法判斷,不限制,才有辦法改正。"""
-    oldest = date.fromisoformat(now()[:10]) - timedelta(days=CHANGE_DAYS)
+    oldest = date.fromisoformat(common.now()[:10]) - timedelta(days=CHANGE_DAYS)
     return valid_date(row["日期"]) and row["日期"] < oldest.isoformat()
 
 
@@ -63,7 +50,7 @@ def has_right(user, action, row):
     return user.can(action, row["申報帳別"]) or compact(user.id) in (compact(row["申報者"]), compact(row["建檔人員"]))
 
 
-class Ledger:
+class Ledger(Approvals):
     """每個方法的 user 都是 verify_users.User;讀寫範圍在這一層檢查,不依賴網頁。"""
     def __init__(self, store, draft_dir):
         self.store = store
@@ -97,7 +84,7 @@ class Ledger:
             else:
                 draft_id = uuid.uuid4().hex
             draft = {
-                "id": draft_id, "owner": user.id, "saved_at": now(),
+                "id": draft_id, "owner": user.id, "saved_at": common.now(),
                 "header": {k: str(header.get(k) or "")[:200] for k in ("store", "receipt", "date", "claimant")},
                 "lines": [{k: str(x.get(k) if x.get(k) is not None else "")[:200]
                            for k in ("item", "qty", "unit", "discount", "amount", "account")} for x in lines],
@@ -164,7 +151,7 @@ class Ledger:
             if current and current != standard:
                 raise AppError(409, f"「{alias}」已經對應到「{current}」")
             if not current:
-                self.store.append_alias([[alias, standard, user.id, now()]])
+                self.store.append_alias([[alias, standard, user.id, common.now()]])
         return standard
 
     # ---- 語音 ----
@@ -181,7 +168,7 @@ class Ledger:
                 dictionary = self._dictionary()
         except Exception:  # 讀不到字典時照聽到的店名填入,預覽時會再比對
             dictionary = {compact(name): name for name in PINNED_STORES}
-        return [parse_header(spoken, dictionary, date.fromisoformat(now()[:10]))]
+        return [parse_header(spoken, dictionary, date.fromisoformat(common.now()[:10]))]
 
     # ---- 新增 ----
     def _check_draft(self, user, draft, records):
@@ -224,7 +211,7 @@ class Ledger:
                     raise AppError(409, "比對未通過,整張單都沒有寫入", preview=result)
                 if token != result["token"]:
                     raise AppError(409, "內容和預覽時不同,請重新預覽。沒有寫入任何資料")
-                stamp = now()
+                stamp = common.now()
                 written = [{**r["row"], "record_id": uuid.uuid4().hex, "doc_id": draft_id, "申報狀態": "active",
                             "建檔人員": user.id, "建檔時戳": stamp, "異動人員": "", "異動時戳": "",
                             **approval(stamp)}
@@ -237,11 +224,7 @@ class Ledger:
     def search(self, user, text="", start="", end="", hide=(), accounts=(), limit=200):
         """start、end 是消費日期的範圍(包含當天),空白表示不限。hide 可含 deleted(已刪除)、readonly(僅供查詢)。
         accounts 是要顯示的申報帳別,空白表示不限。"""
-        for label, day in (("開始日期", start), ("結束日期", end)):
-            if day and not valid_date(day):
-                raise AppError(400, f"{label}不正確")
-        if start and end and start > end:
-            raise AppError(400, "開始日期不能晚於結束日期")
+        check_range(start, end)
         with self.lock:
             rows = [r for r in self.store.records() if r["申報狀態"] in ("active", "deleted")]
         active = [r for r in rows if r["申報狀態"] == "active"]
@@ -264,9 +247,10 @@ class Ledger:
         for word in clean(text).split():
             rows = [r for r in rows if any(compact(word) in compact(r[c]) for c in SEARCH_FIELDS)]
         rows.sort(key=lambda r: (r["日期"], r["建檔時戳"]), reverse=True)
+        codes = self._codes(rows[:limit])
         def shown(r):  # 已刪除的列只供查看
             live = r["申報狀態"] == "active"
-            return {**r, "version": digest(r), "deleted": not live, "expired": live and expired(r),
+            return {**r, "version": digest(r), **codes.get(r["record_id"], {"code": "", "month": ""}), "deleted": not live, "expired": live and expired(r),
                     "can_mod": live and can_change(user, "mod", r), "can_del": live and can_change(user, "del", r),
                     "siblings": max(sizes[r["doc_id"]] - 1, 0) if live and r["doc_id"] not in locked else 0}
         return {"total": len(rows), "deleted": sum(r["申報狀態"] == "deleted" for r in rows),
@@ -356,19 +340,50 @@ class Ledger:
                 raise AppError(409, "比對未通過,沒有做任何變更", preview=preview)
             if token != preview["token"]:
                 raise AppError(409, "內容和預覽時不同,請重新預覽。沒有做任何變更")
-            stamp = now()
+            stamp = common.now()
             audit = {"異動人員": user.id, "異動時戳": stamp, **approval(stamp, user.id if action == "delete" else None)}
             changes = [(old, {**new, **audit}) for old, new in changes]
-            self.store.replace_records([new for _, new in changes])
             verb = "修改" if action == "update" else "刪除"
             first = changes[0][1]
             message = f"已{verb} {first['日期']} {first['店名']}「{first['品項或說明']}」"
             if len(changes) > 1:
                 message += f"等同一張單的 {len(changes)} 筆"
-            try:
-                self.store.append_logs([[stamp, user.id, verb, old["record_id"]]
-                                        + [json.dumps({c: r[c] for c in COLUMNS}, ensure_ascii=False)
-                                           for r in (old, new)] for old, new in changes])
-            except Exception:
-                message += "。但異動紀錄寫入失敗,請通知管理者"
-            return {"message": message}
+            return {"message": message + self._write(stamp, user, verb, changes)}
+
+    def _settled(self):
+        return {r["record_id"]: r for r in self.store.settlements()}
+
+    def _codes(self, rows):
+        """已核定的列各自的認列碼和月結年月 {record_id: {code, month}}。沒有已核定的列就不用多讀一個分頁。"""
+        approved = {r["record_id"] for r in rows if r["核定狀態"] == "approved"}
+        if not approved:
+            return {}
+        with self.lock:
+            return {key: {"code": r["認列碼"], "month": r["月結年月"]} for key, r in self._settled().items() if key in approved}
+
+    def _write(self, stamp, user, verb, changes, before=None, after=None):
+        """寫入申報資料、結算資料和異動紀錄,回傳要附加在訊息後面的文字。
+
+        before、after 是 {record_id: 結算資料}。沒有給 after 時,已認列過的資料只更新認列狀態。
+        """
+        if after is None:
+            before = self._settled()
+            after = {new["record_id"]: {**before[new["record_id"]], "認列狀態": new["核定狀態"]}
+                     for _, new in changes if new["record_id"] in before}
+        # 先寫結算資料:後面失敗時申報資料還沒變,再做一次同樣的作業就會補齊,不會多一筆
+        if after:
+            self.store.save_settlements(list(after.values()))
+        try:
+            self.store.replace_records([new for _, new in changes])
+        except Exception as error:
+            if after:
+                raise StoreError(f"「結算資料」已更新,但「申報資料」沒有確認寫入,請重新整理後再{verb}一次") from error
+            raise
+        pack = lambda row, settled: json.dumps({**{c: row[c] for c in COLUMNS}, **({"結算資料": settled} if settled else {})}, ensure_ascii=False)
+        # 資料已經寫入,所以紀錄失敗也不能當成整個作業失敗
+        try:
+            self.store.append_logs([[stamp, user.id, verb, old["record_id"], pack(old, before.get(old["record_id"])),
+                                     pack(new, after.get(old["record_id"]))] for old, new in changes])
+        except Exception:
+            return "。但異動紀錄寫入失敗,請通知管理者"
+        return ""

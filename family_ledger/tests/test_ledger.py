@@ -14,7 +14,7 @@ from ledger.config import Config, load_config
 from ledger.rules.parse_speech import CLAIMANT_SPOKEN, number, parse_header, parse_lines
 from ledger.rules.validate_fields import ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
-from ledger.storage.access_sheets import LOG,MAIN, GoogleStore, LocalStore, StoreError
+from ledger.storage.access_sheets import CATEGORY, LOG, MAIN, SEED_CATEGORIES, SETTLE, GoogleStore, LocalStore, StoreError
 from ledger.users.verify_users import (ALL, USER_COLUMNS, Directory, User, csv_source, google_source, hash_password, open_users, parse_users,
                                        verify_password)
 from ledger.web.web import make_app, make_server
@@ -27,7 +27,7 @@ logging.getLogger("ledger").disabled = True  # 測試會故意製造錯誤
 
 
 def setUpModule():  # 固定今天的日期,測試結果才不會隨時間改變
-    clock = mock.patch("ledger.records.process_records.now", return_value="2026-12-27 12:00:00")
+    clock = mock.patch("ledger.records.common.now", return_value="2026-12-27 12:00:00")
     clock.start()
     unittest.addModuleCleanup(clock.stop)
 
@@ -150,6 +150,18 @@ class LedgerTests:
 
     def fields(self, **kw):
         return {**HEADER, **LINE, **kw}
+
+    def approve(self, *names, month="202701", user="boss", state="pending", categories={}, **kw):
+        """核定指定品項,不同帳別分開送出;中分類沒有指定時用該帳別可用的第一個。"""
+        first = {"A": "A10", "B": "B10", "C": "C20", "D": "D30", "E": "E30"}
+        rows = [r for r in self.ledger.approvals(full(user), state)["rows"] if r["品項或說明"] in names]
+        for account in sorted({r["申報帳別"] for r in rows}):
+            self.ledger.commit_approvals(full(user), "approved", [
+                {"record_id": r["record_id"], "version": r["version"], "category": categories.get(r["品項或說明"], first[account]), **kw}
+                for r in rows if r["申報帳別"] == account], month)
+
+    def settled(self):
+        return {r["認列碼"]: (r["月結年月"], r["中分類"], r["認列說明"], r["認列狀態"]) for r in self.store.settlements()}
 
     def test_every_row_is_complete(self):
         self.add(lines=[LINE, {**LINE, "item": "麵包"}])
@@ -344,7 +356,7 @@ class LedgerTests:
 
     def test_approval_fields(self):
         approval = lambda: [[r[c] for c in APPROVAL_FIELDS] for r in self.store.records()]
-        at = lambda stamp: mock.patch("ledger.records.process_records.now", return_value=stamp)
+        at = lambda stamp: mock.patch("ledger.records.common.now", return_value=stamp)
         row = lambda: next(r for r in self.ledger.search(full("tester"))["rows"] if r["項次"] == 1)
         with at("2026-12-27 08:00:00"):
             self.add(lines=[LINE, {**LINE, "item": "麵包"}])
@@ -361,6 +373,277 @@ class LedgerTests:
             self.change(row(), "delete")
         self.assertEqual(approval(), [["deleted", "editor", "2026-12-27 11:00:00"], ["pending", "pending", "2026-12-27 10:00:00"]])
         self.assertEqual([r["異動時戳"] for r in self.store.records()], ["2026-12-27 11:00:00", "2026-12-27 10:00:00"])
+
+    def test_approvals(self):
+        self.add(lines=[LINE, {**LINE, "item": "香皂", "account": "B"}, {**LINE, "item": "電扇", "account": "E"}])
+        at = lambda stamp: mock.patch("ledger.records.common.now", return_value=stamp)
+        pick = lambda user, state="pending": [{"category": "B10", **{k: r[k] for k in ("record_id", "version")}} for r in self.ledger.approvals(user, state)["rows"]]
+        saved = lambda: {r["品項或說明"]: [r[c] for c in APPROVAL_FIELDS] for r in self.store.records()}
+        keeper = limited("keeper", "ABCDE", "ABCDE", "AB", "BC")  # 修改和刪除範圍都有的只有 B
+        self.assertEqual([r["品項或說明"] for r in self.ledger.approvals(keeper)["rows"]], ["香皂"])
+        self.fails(403, self.ledger.commit_approvals, keeper, "approved", pick(full("boss")))  # 其中一筆不行,全部不寫
+        self.assertEqual({v[0] for v in saved().values()}, {"pending"})
+        with at("2026-12-27 13:00:00"):
+            self.assertEqual(self.ledger.commit_approvals(keeper, "approved", pick(keeper), "202612")["message"],
+                             "已核定 1 筆,已寫入結算資料,認列碼 12B01")
+        self.assertEqual(saved()["香皂"], ["approved", "keeper", "2026-12-27 13:00:00"])
+        with at("2026-12-27 14:00:00"):
+            self.assertEqual(self.ledger.commit_approvals(full("boss"), "rejected", pick(full("boss")))["message"], "已退件 2 筆")
+        self.assertEqual(saved()["牛奶"], ["rejected", "boss", "2026-12-27 14:00:00"])
+        self.assertEqual(self.ledger.approvals(full("boss"))["counts"], {"pending": 0, "approved": 1, "rejected": 2})
+        row = next(r for r in self.store.records() if r["品項或說明"] == "香皂")
+        self.assertEqual((row["異動人員"], row["異動時戳"], row["申報狀態"]), ("", "", "active"))  # 核定不算修改
+        self.assertEqual([r["動作"] for r in self.store._table(LOG)], ["核定", "退件", "退件"])
+        self.fails(409, self.ledger.commit_approvals, keeper, "approved", pick(keeper, "approved"))  # 已經核定
+        self.ledger.commit_approvals(keeper, "rejected", pick(keeper, "approved"))  # 按錯可以改
+        self.assertEqual(saved()["香皂"][0], "rejected")
+
+    def test_settlement_rows(self):
+        self.add(lines=[LINE, {**LINE, "item": "香皂", "account": "B"}, {**LINE, "item": "雞蛋"}])
+        self.approve("牛奶", note=" 早餐 ")
+        self.approve("香皂", "雞蛋")
+        self.assertEqual(self.settled(), {"01A01": ("202701", "A10", "早餐", "approved"), "01A02": ("202701", "A10", "無", "approved"),
+                                          "01B01": ("202701", "B10", "無", "approved")})
+        milk = next(r for r in self.store.records() if r["品項或說明"] == "牛奶")
+        first = next(r for r in self.store.settlements() if r["認列碼"] == "01A01")
+        self.assertEqual((first["record_id"], first["doc_id"]), (milk["record_id"], milk["doc_id"]))
+        self.assertEqual(json.loads(self.store._table(LOG)[0]["修改後"])["結算資料"]["認列碼"], "01A01")
+        # 查詢和審核清單都附上認列碼;退件後就不再顯示
+        codes = lambda rows: {r["品項或說明"]: r["code"] for r in rows}
+        shown = {"牛奶": "01A01", "香皂": "01B01", "雞蛋": "01A02"}
+        self.assertEqual(codes(self.ledger.search(full("tester"))["rows"]), shown)
+        listed = self.ledger.approvals(full("boss"), "approved")["rows"]
+        self.assertEqual(codes(listed), shown)
+        months = lambda rows: {r["品項或說明"]: r["month"] for r in rows}
+        self.assertEqual((months(listed), months(self.ledger.search(full("tester"))["rows"])), (dict.fromkeys(shown, "202701"),) * 2)
+        self.ledger.commit_approvals(full("boss"), "rejected", [{k: r[k] for k in ("record_id", "version")} for r in listed if r["品項或說明"] == "香皂"])
+        self.assertEqual(codes(self.ledger.search(full("tester"))["rows"]), {**shown, "香皂": ""})
+        self.assertEqual(months(self.ledger.search(full("tester"))["rows"]), {"牛奶": "202701", "香皂": "", "雞蛋": "202701"})
+        self.assertEqual(months(self.ledger.approvals(full("boss"), "rejected")["rows"]), {"香皂": ""})
+        # 別的年份、別的月份各自從 01 起算
+        self.add({"receipt": "0001"}, lines=[{**LINE, "item": "豆漿"}, {**LINE, "item": "吐司"}])
+        self.approve("豆漿", month="202801")
+        self.approve("吐司", month="202702")
+        self.assertEqual(sorted(r["認列碼"] for r in self.store.settlements()), ["01A01", "01A01", "01A02", "01B01", "02A01"])
+
+    def test_settlement_follows_changes(self):
+        self.add()
+        find = lambda: self.ledger.search(full("tester"))["rows"][0]
+        self.approve("牛奶", note="早餐")
+        self.change(find(), "update", self.fields(amount="999"))
+        self.assertEqual(self.settled(), {"01A01": ("202701", "A10", "早餐", "pending")})
+        self.assertEqual(self.ledger.settle_options(full("boss"), [find()["record_id"]])["settled"][find()["record_id"]], {"category": "A10", "note": "早餐"})
+        self.approve("牛奶", category="A30")  # 重新核定時更新同一列,沿用認列碼
+        self.assertEqual(self.settled(), {"01A01": ("202701", "A30", "無", "approved")})
+        row = self.ledger.approvals(full("boss"), "approved")["rows"][0]
+        self.ledger.commit_approvals(full("boss"), "rejected", [{"record_id": row["record_id"], "version": row["version"]}])
+        self.assertEqual(self.settled()["01A01"][3], "rejected")
+        self.approve("牛奶", state="rejected", month="202702")  # 換月份才取新號
+        self.assertEqual(self.settled(), {"02A01": ("202702", "A10", "無", "approved")})
+        self.change(find(), "delete")
+        self.assertEqual(self.settled()["02A01"][3], "deleted")
+
+    def test_settlement_shared_code(self):
+        names = ("牛奶", "雞蛋", "便當", "香皂")
+        self.add(lines=[{**LINE, "item": n, "account": "B" if n == "香皂" else "A"} for n in names])
+        codes = lambda: {r["品項或說明"]: r["code"] for r in self.ledger.search(full("tester"))["rows"]}
+        ids = {r["品項或說明"]: r["record_id"] for r in self.store.records()}
+        options = lambda *items, **kw: self.ledger.settle_options(full("boss"), [ids[n] for n in items], **kw)
+        def reject(*items):
+            rows = [r for r in self.ledger.approvals(full("boss"), "approved")["rows"] if r["品項或說明"] in items]
+            self.ledger.commit_approvals(full("boss"), "rejected", [{"record_id": r["record_id"], "version": r["version"]} for r in rows])
+        # 同一次核定共用一個認列碼,和中分類無關;不同帳別不能一起核定
+        self.fails(400, options, *names)
+        self.assertEqual(options(*names[:3], month="202701")["codes"], {"A": "01A01"})
+        self.assertEqual(options("香皂", month="202701")["codes"], {"B": "01B01"})
+        self.approve("牛奶", "便當", "香皂", categories={"便當": "A30"})
+        self.assertEqual(codes(), {"牛奶": "01A01", "便當": "01A01", "香皂": "01B01", "雞蛋": ""})
+        self.assertEqual({r["中分類"] for r in self.store.settlements() if r["認列碼"] == "01A01"}, {"A10", "A30"})  # 每筆各自存
+        self.assertEqual(options("雞蛋", month="202701")["codes"], {"A": "01A02"})  # 下一次核定取下一號
+        # 畫面上的認列碼被別人用掉就停止
+        row = self.ledger.approvals(full("boss"))["rows"][0]
+        item = {"record_id": row["record_id"], "version": row["version"], "category": "A10"}
+        self.fails(409, self.ledger.commit_approvals, full("boss"), "approved", [item], "202701", {"A": "01A01"})
+        self.ledger.commit_approvals(full("boss"), "approved", [item], "202701", {"A": "01A02"})
+        # 只退件其中一筆,另一筆不受影響;重新核定時沿用原本的月份和認列碼
+        reject("牛奶")
+        self.assertEqual(sorted(r["認列狀態"] for r in self.store.settlements()), ["approved"] * 3 + ["rejected"])
+        again = options("牛奶")
+        self.assertEqual((again["month"], again["codes"]), ("202701", {"A": "01A01"}))
+        self.approve("牛奶", state="rejected", categories={"牛奶": "A30"})
+        self.assertEqual(codes()["牛奶"], "01A01")
+        # 沒有核定權限的看不到
+        self.fails(403, self.ledger.settle_options, limited("viewer", "ABCDE", "", "", ""), [ids["牛奶"]])
+        self.fails(404, self.ledger.settle_options, limited("bc", "BC", "BC"), [ids["牛奶"]])
+        self.fails(400, self.ledger.settle_options, full("boss"), [])
+
+    def test_settlement_typed_code(self):
+        self.add(lines=[{**LINE, "item": n, "account": "B" if n == "香皂" else "A"} for n in ("牛奶", "雞蛋", "便當", "香皂")])
+        saved = lambda: {r["品項或說明"]: r["code"] for r in self.ledger.search(full("tester"))["rows"] if r["code"]}
+        def approve(*names, codes, suggested, month="202701"):
+            rows = [r for r in self.ledger.approvals(full("boss"))["rows"] if r["品項或說明"] in names]
+            return self.ledger.commit_approvals(full("boss"), "approved", [
+                {"record_id": r["record_id"], "version": r["version"], "category": r["申報帳別"] + "10"} for r in rows], month, codes, suggested)
+        def refuse(status, *names, **kw):
+            self.assertRaises(AppError, approve, *names, **kw)
+            try: approve(*names, **kw)
+            except AppError as error: self.assertEqual(error.status, status, error.message)
+        first = {"A": "01A01"}
+        for code in ("", "01A1", "01A00", "01A100", "02A05", "01B05", "ABCDE", None, 5):  # 格式、月別、帳別都要對
+            refuse(400, "牛奶", codes={"A": code}, suggested=first)
+        for codes in ({}, [], "01A05", {"A": "01A05", "B": "01B05"}):
+            refuse(400, "牛奶", codes=codes, suggested=first)
+        refuse(400, "牛奶", codes={"A": "01A05"}, suggested=first, month="202713")
+        self.assertEqual(saved(), {})
+        # 自行輸入的號碼:小寫和全形都接受,下一次仍從最小的空號建議
+        self.assertIn("認列碼 01A05", approve("牛奶", codes={"A": " ０1a05 "}, suggested=first)["message"])
+        egg = next(r["record_id"] for r in self.store.records() if r["品項或說明"] == "雞蛋")
+        self.assertEqual(self.ledger.settle_options(full("boss"), [egg], "202701")["codes"], {"A": "01A01"})
+        # 沒改過的建議取號已經被用掉就停止;自己輸入相同的號碼則可以併入
+        refuse(409, "雞蛋", codes={"A": "01A05"}, suggested={"A": "01A05"})
+        approve("雞蛋", codes={"A": "01A05"}, suggested={"A": "01A06"})
+        # 不同帳別一起送出時全部不寫入
+        refuse(400, "便當", "香皂", codes={"A": "01A06", "B": "01B01"}, suggested={"A": "01A06", "B": "01B01"})
+        self.assertEqual(saved(), {"牛奶": "01A05", "雞蛋": "01A05"})
+        approve("便當", codes={"A": "01A99"}, suggested={"A": "01A06"})
+        approve("香皂", codes={"B": "01B01"}, suggested={"B": "01B01"})
+        self.assertEqual(saved(), {"牛奶": "01A05", "雞蛋": "01A05", "便當": "01A99", "香皂": "01B01"})
+
+    def test_settlement_fills_gaps(self):
+        self.add(lines=[{**LINE, "item": n} for n in ("牛奶", "雞蛋", "便當", "豆漿", "麵包")])
+        ids = {r["品項或說明"]: r["record_id"] for r in self.store.records()}
+        suggest = lambda name, month="202701": self.ledger.settle_options(full("boss"), [ids[name]], month)["codes"]["A"]
+        def approve(name, code, suggested, month="202701", state="pending"):
+            row = next(r for r in self.ledger.approvals(full("boss"), state)["rows"] if r["品項或說明"] == name)
+            self.ledger.commit_approvals(full("boss"), "approved", [
+                {"record_id": row["record_id"], "version": row["version"], "category": "A10"}], month, {"A": code}, {"A": suggested})
+        def reject(name):
+            row = next(r for r in self.ledger.approvals(full("boss"), "approved")["rows"] if r["品項或說明"] == name)
+            self.ledger.commit_approvals(full("boss"), "rejected", [{"record_id": row["record_id"], "version": row["version"]}])
+        approve("牛奶", "01A01", "01A01")
+        approve("雞蛋", "01A04", "01A02")  # 手動跳號
+        self.assertEqual((suggest("便當"), suggest("便當", "202702")), ("01A02", "02A01"))  # 先補最小的空號,別的月份不受影響
+        approve("便當", "01A02", "01A02")
+        self.assertEqual(suggest("豆漿"), "01A03")
+        approve("豆漿", "01A03", "01A03")
+        self.assertEqual(suggest("麵包"), "01A05")  # 補滿後才往下取
+        reject("便當")  # 退件的號碼仍算已使用,重新核定時沿用
+        self.assertEqual((suggest("麵包"), suggest("便當")), ("01A05", "01A02"))
+        approve("便當", "02A01", "02A01", "202702", "rejected")  # 改到別的月份,原本的號碼才空出來
+        self.assertEqual(suggest("麵包"), "01A02")
+        approve("麵包", "01A05", "01A05")  # 畫面開著時多出更小的空號,看到的建議取號仍沒人用,照樣可以核定
+        self.assertEqual(sorted(r["認列碼"] for r in self.store.settlements()), ["01A01", "01A03", "01A04", "01A05", "02A01"])
+
+    def test_approval_filters(self):
+        self.add(lines=[LINE, {**LINE, "item": "香皂", "account": "B"}])
+        self.add({"store": "全聯", "receipt": "5678", "date": "2026-12-20"}, lines=[{**LINE, "item": "雞蛋"}, {**LINE, "item": "便當"}])
+        self.approve("牛奶")
+        self.approve("雞蛋", month="202612")
+        find = lambda state="approved", **kw: {r["品項或說明"] for r in self.ledger.approvals(full("boss"), state, **kw)["rows"]}
+        self.assertEqual(find(), {"牛奶", "雞蛋"})
+        every = {r["品項或說明"]: r["code"] for r in self.ledger.approvals(full("boss"), "all")["rows"]}
+        self.assertEqual(every, {"牛奶": "01A01", "雞蛋": "12A01", "香皂": "", "便當": ""})
+        for text, items in {"全聯": {"雞蛋"}, "0372": {"牛奶"}, "牛": {"牛奶"}, "12a01": {"雞蛋"}, "全聯 01A01": set()}.items():
+            self.assertEqual(find(text=text), items, text)
+        self.assertEqual((find(month="202612"), find("pending", month="202612")), ({"雞蛋"}, set()))
+        self.assertEqual((find(start="2026-12-26"), find(end="2026-12-20")), ({"牛奶"}, {"雞蛋"}))  # 含當天
+        self.assertEqual((find("all", account="A"), find("all", account="B"), find("all", account="C")), ({"牛奶", "雞蛋", "便當"}, {"香皂"}, set()))
+        self.assertEqual(find("all", account="A", month="202612"), {"雞蛋"})  # 和其他條件一起套用
+        self.assertEqual(self.ledger.approvals(full("boss"), account="B")["counts"], {"pending": 1, "approved": 0, "rejected": 0})
+        self.assertEqual(self.ledger.approvals(limited("b", "B", "B"), "all", account="A")["rows"], [])
+        # 只有已核定的列附上中分類的代碼和名稱;類別表已經沒有的只顯示代碼
+        categories = lambda: {r["品項或說明"]: r["category"] for r in self.ledger.approvals(full("boss"), "all")["rows"]}
+        self.assertEqual(categories(), {"牛奶": "A10 食物品水", "雞蛋": "A10 食物品水", "香皂": "", "便當": ""})
+        with mock.patch.object(self.store, "categories", return_value=[]):
+            self.assertEqual(categories()["牛奶"], "A10")
+        row = next(r for r in self.ledger.approvals(full("boss"), "approved")["rows"] if r["品項或說明"] == "雞蛋")
+        self.ledger.commit_approvals(full("boss"), "rejected", [{"record_id": row["record_id"], "version": row["version"]}])
+        self.assertEqual(categories()["雞蛋"], "")
+        self.approve("雞蛋", month="202612", state="rejected")
+        # 筆數依條件計算;快選的月份和日期起訖不受條件影響
+        result = self.ledger.approvals(full("boss"), text="全聯", month="202612")
+        self.assertEqual(result["counts"], {"pending": 0, "approved": 1, "rejected": 0})
+        self.assertEqual((result["months"], result["first_date"], result["last_date"]), (["202701", "202612"], "2026-12-20", "2026-12-26"))
+        # 只看得到自己能核定的帳別
+        self.assertEqual(self.ledger.approvals(limited("b", "B", "B"))["months"], [])
+        self.fails(400, self.ledger.approvals, full("boss"), "pending", "", "2026-12-27", "2026-12-26")
+        self.fails(400, self.ledger.approvals, full("boss"), "pending", "", "2026-13-01")
+
+    def test_settlement_checks(self):
+        self.add()
+        def refuse(status, **kw):
+            with self.assertRaises(AppError) as caught:
+                self.approve("牛奶", **kw)
+            self.assertEqual(caught.exception.status, status, caught.exception.message)
+        for month in ("", "2027", "202713", "202700", "2027-01"):
+            refuse(400, month=month)
+        for category in ("", "B10", "A99", "A20"):  # 別的帳別、不存在、已停用
+            refuse(400, category=category)
+        refuse(400, note="字" * 101)
+        fake = lambda code, **kw: {"record_id": code, "doc_id": "", "月結年月": "202701", "中分類": "A10", "認列碼": code, "認列說明": "", "認列狀態": "approved", **kw}
+        self.assertEqual((self.store.settlements(), self.store.records()[0]["核定狀態"]), ([], "pending"))
+        self.store.save_settlements([fake(f"01A{n:02d}") for n in range(1, 100) if n != 50])
+        self.approve("牛奶")
+        self.assertIn("01A50", self.settled())  # 用到 99 號,但中間還有空號
+        self.add({"receipt": "0001"}, lines=[{**LINE, "item": "豆漿"}])
+        options = self.ledger.settle_options(full("boss"), [next(r["record_id"] for r in self.store.records() if r["品項或說明"] == "豆漿")], "202701")
+        self.assertEqual((options["codes"], "99" in options["error"]), ({}, True))
+        with self.assertRaises(AppError) as caught:
+            self.approve("豆漿")  # 用完 99 號就停止,不寫入
+        self.assertEqual((caught.exception.status, len(self.store.settlements())), (409, 99))
+        row = next(r for r in self.ledger.approvals(full("boss"))["rows"] if r["品項或說明"] == "豆漿")  # 沒有建議取號時仍可自行輸入
+        self.ledger.commit_approvals(full("boss"), "approved", [{"record_id": row["record_id"], "version": row["version"], "category": "A10"}], "202701", {"A": "01A50"}, {})
+        self.assertEqual([r["認列碼"] for r in self.store.settlements()].count("01A50"), 2)
+
+    def test_settlement_ignores_pasted_ids(self):
+        """人工貼上、沒有認列碼的列不算已認列,也不會被更動。"""
+        self.add()
+        row = self.store.records()[0]
+        pasted = [row["record_id"], row["doc_id"], "", "", "", "", ""]
+        self.store._append(SETTLE, [["record_id", "doc_id", "", "", "", "", ""], pasted])
+        self.approve("牛奶")
+        self.assertEqual(list(self.settled()), ["01A01"])
+        self.assertIn(pasted, self.store._values(SETTLE))
+
+    def test_settlement_columns_can_move(self):
+        moved = ["認列碼", "中分類", "record_id", "月結年月", "doc_id", "認列狀態", "認列說明"]
+        self.store._replace(SETTLE, {1: moved})
+        self.add()
+        self.approve("牛奶", note="早餐")
+        row = self.store.records()[0]
+        self.assertEqual(self.store._values(SETTLE)[1], ["01A01", "A10", row["record_id"], "202701", row["doc_id"], "approved", "早餐"])
+        self.change(self.ledger.search(full("tester"))["rows"][0], "update", self.fields(amount="999"))  # 更新同一列也要對到欄位
+        self.assertEqual(self.store._values(SETTLE)[1][0::5], ["01A01", "pending"])
+        self.store._replace(SETTLE, {1: ["編號", *moved[1:]]})  # 改名還是要停止
+        self.assertRaises(StoreError, self.store.settlements)
+
+    def test_settlement_heals_after_failure(self):
+        self.add()
+        with mock.patch.object(self.store, "replace_records", side_effect=OSError), self.assertRaises(StoreError):
+            self.approve("牛奶")
+        self.assertEqual(self.store.records()[0]["核定狀態"], "pending")
+        self.approve("牛奶")  # 再做一次就補齊,不會多一筆
+        self.assertEqual((list(self.settled()), self.store.records()[0]["核定狀態"]), (["01A01"], "approved"))
+
+    def test_approval_conflicts(self):
+        self.add()
+        row = self.ledger.search(full("tester"))["rows"][0]
+        item = {"record_id": row["record_id"], "version": row["version"]}
+        commit = lambda *args: self.fails(args[0], self.ledger.commit_approvals, *args[1:])
+        for items in ([], None, ["x"], [item, item], [item] * 201):
+            commit(400, full("boss"), "approved", items)
+        commit(400, full("boss"), "pending", [item])
+        commit(404, limited("bc", "BC", "BC"), "approved", [item])  # 不透露範圍以外的資料
+        commit(403, limited("viewer", "ABCDE", "", "", ""), "approved", [item])
+        self.assertEqual(self.ledger.approvals(limited("viewer", "ABCDE", "", "", ""))["rows"], [])
+        self.change(row, "update", self.fields(amount="999"))
+        commit(409, full("boss"), "approved", [item])  # 看到的內容已經過時
+        row = self.ledger.search(full("tester"))["rows"][0]
+        self.change(row, "delete")
+        self.assertEqual(self.ledger.approvals(full("boss"))["rows"], [])
+        row = self.ledger.search(full("tester"))["rows"][0]
+        commit(409, full("boss"), "approved", [{"record_id": row["record_id"], "version": row["version"]}])
+        self.assertEqual(self.store.records()[0]["核定狀態"], "deleted")
 
     def test_date_range(self):
         for n, day in enumerate(("2026-11-26", "2026-11-27", "2026-12-26", "2027-01-01")):
@@ -650,6 +933,8 @@ class GoogleLedgerTest(LedgerTests, unittest.TestCase):
     def make_store(self):
         store = GoogleStore("", "", book=FakeBook())
         store.setup()
+        store.book.worksheet(CATEGORY).rows[0].append("更新說明")  # 人工維護的分頁,右邊可以有其他欄位
+        store.book.worksheet(CATEGORY).rows += [list(r) for r in SEED_CATEGORIES]
         return store
 
     def test_setup_keeps_existing_data(self):
@@ -997,6 +1282,27 @@ class WebTest(unittest.TestCase):
         with mock.patch.object(LocalStore, "aliases", side_effect=ConnectionError):  # 讀不到字典時仍可使用
             self.assertEqual(self.call("/api/speech", {"part": "header", "text": "全聯"})[0], 200)
         self.assertEqual(self.call("/api/drafts")[1], {"drafts": []})  # 只拆欄位,不存檔
+
+    def test_approvals_over_http(self):
+        self.assertEqual(self.call("/api/approvals")[0], 401)
+        self.assertEqual(self.call("/api/approvals", {"decision": "approved", "items": []})[0], 401)
+        self.call("/api/login", {"id": "tester", "password": "correct-horse"})
+        self.assertEqual(self.call("/api/session")[1]["approve"], list("ABCDE"))
+        draft = self.call("/api/drafts", {"header": HEADER, "lines": [LINE]})[1]["id"]
+        self.call(f"/api/drafts/{draft}/commit", {"token": self.call(f"/api/drafts/{draft}/preview", {})[1]["token"]})
+        row = self.call("/api/approvals")[1]["rows"][0]
+        item = {"record_id": row["record_id"], "version": row["version"], "category": "A10", "note": ""}
+        self.assertEqual(self.call("/api/approvals/options", {"ids": [row["record_id"]]})[1]["categories"][0], {"code": "A10", "name": "食物品水", "start": "202501", "end": ""})
+        self.assertEqual(self.call("/api/approvals", {"decision": "approved", "items": [item]})[0], 400)  # 沒有月結年月
+        self.assertEqual(self.call("/api/approvals", {"decision": "approved", "month": "202701", "items": [item]}),
+                         (200, {"message": "已核定 1 筆,已寫入結算資料,認列碼 01A01"}))
+        self.assertEqual(self.call("/api/approvals?state=approved")[1]["rows"][0]["核定人員"], "tester")
+        self.assertEqual([self.call(f"/api/approvals?state=approved&{query}")[1]["counts"]["approved"] for query in
+                          ("q=01a01", "q=99", "month=202701", "month=202612", "start=2026-12-26&end=2026-12-26", "account=A", "account=B")], [1, 0, 1, 0, 1, 1, 0])
+        self.assertEqual(self.call("/api/approvals?state=deleted")[0], 400)
+        self.call("/api/login", {"id": "bc", "password": "correct-horse"})  # 不能刪除,就不能核定
+        self.assertEqual(self.call("/api/session")[1]["approve"], [])
+        self.assertEqual(self.call("/api/approvals/options", {"ids": [row["record_id"]]})[0], 404)
 
     def test_scopes_over_http(self):
         self.call("/api/login", {"id": "tester", "password": "correct-horse"})

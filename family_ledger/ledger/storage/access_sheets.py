@@ -10,15 +10,24 @@ from pathlib import Path
 from ..rules.validate_fields import COLUMNS, INT_FIELDS
 
 # 第二份 Google Sheet(記帳資料,.env 的 SHEET_ID_LEDGER_RAW)的分頁名稱
-MAIN, DICT, LOG = "申報資料", "店名字典", "異動紀錄"  # 「結算資料」「中分類」由人工維護,程式不讀寫
-# 各分頁第一列的標題。讀取時必須完全相符(含順序),否則停止作業
+MAIN, DICT, LOG = "申報資料", "店名字典", "異動紀錄"
+SETTLE, CATEGORY = "結算資料", "中分類"  # 核定時寫入結算資料;中分類由人工維護,程式只讀取
+# 各分頁第一列的標題。讀取時必須完全相符(含順序;結算資料可以任意調換順序),否則停止作業
 HEADERS = {
     MAIN: COLUMNS,  # 記帳明細;欄位定義在 rules/validate_fields.py
     DICT: ["別名", "標準店名", "建檔人員", "建檔時戳"],  # 輸入的店名對應到標準店名
-    LOG: ["時戳", "人員", "動作", "record_id", "修改前", "修改後"],  # 每次修改、刪除的紀錄
+    LOG: ["時戳", "人員", "動作", "record_id", "修改前", "修改後"],  # 每次修改、刪除、核定、退件的紀錄
+    SETTLE: ["record_id", "doc_id", "中分類", "月結年月", "認列碼", "認列說明", "認列狀態"],
+    CATEGORY: ["主分類", "中分類", "名稱", "完整名稱", "開始日期", "結束日期", "備註"],  # 右邊可以有其他欄位
 }
 SEED = [["小七", "小七"], ["7-ELEVEN", "小七"], ["7-11", "小七"], ["統一超商", "小七"],
         ["全聯", "全聯"], ["全聯福利中心", "全聯"], ["PX Mart", "全聯"]]
+
+# 只給本機模擬資料使用;Google Sheet 的中分類由管理者自行填寫
+SEED_CATEGORIES = [[group, code, name, code + name, "2025-01-01", end, ""] for group, code, name, end in (
+    ("A飲食餐水", "A10", "食物品水", ""), ("A飲食餐水", "A20", "零食飲料", "2025-01-01"), ("A飲食餐水", "A30", "外買餐食", ""),
+    ("B日常用品", "B10", "乾衛紙品", ""), ("B日常用品", "B20", "身體清潔", ""), ("C居家物業", "C20", "電力能源", ""),
+    ("D住屋管理", "D30", "修屋物料", ""), ("E家電用器", "E30", "新購汰舊", ""))]
 
 
 class StoreError(Exception):
@@ -42,7 +51,7 @@ def _to_dict(header, values):
                 row[name] = int(value)
             except (TypeError, ValueError):
                 row[name] = value
-        elif name == "日期" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        elif name in ("日期", "開始日期", "結束日期") and isinstance(value, (int, float)) and not isinstance(value, bool):
             # 有人在 Sheet 手動輸入日期時,Google 會回傳序號
             row[name] = (date(1899, 12, 30) + timedelta(days=int(value))).isoformat()
         elif name == "核定時戳" and isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -57,11 +66,18 @@ class _Base:
     def _append(self, tab, rows): raise NotImplementedError
     def _replace(self, tab, rows): raise NotImplementedError  # rows 是 {列號: 內容}
 
-    def _table(self, tab):
-        values = self._values(tab)
-        if not values or [str(v) for v in values[0]] != HEADERS[tab]:
+    def _read(self, tab):
+        """回傳 (標題列, 各列內容)。"""
+        values, expected = self._values(tab), HEADERS[tab]
+        header = [str(v) for v in values[0]] if values else []
+        if tab == CATEGORY:
+            header = header[:len(expected)]
+        if (sorted(header) != sorted(expected)) if tab == SETTLE else (header != expected):
             raise StoreError(f"「{tab}」分頁的標題列與系統不符,已停止作業以免寫錯欄位")
-        return [_to_dict(HEADERS[tab], v) for v in values[1:]]
+        return header, [_to_dict(header, v) for v in values[1:]]
+
+    def _table(self, tab):
+        return self._read(tab)[1]
 
     def records(self):
         return [r for r in self._table(MAIN) if r["record_id"]]
@@ -82,6 +98,33 @@ class _Base:
         if any([r for r in saved if r["record_id"] == row["record_id"]] != [row] for row in rows):
             raise StoreError("寫入後複查不一致,請到 Google Sheet 確認這次修改的那筆資料")
 
+    def settlements(self):
+        """已認列的結算資料。沒有認列碼的列(例如人工貼上的 ID)不算,程式也不會更動。"""
+        return [r for r in self._table(SETTLE) if r["record_id"] and r["認列碼"]]
+
+    def save_settlements(self, rows):
+        """一個 record_id 只有一筆:已認列過的更新原本那列,其他的新增。"""
+        (header, table), targets, added = self._read(SETTLE), {}, []
+        for row in rows:
+            hits = [i for i, r in enumerate(table, start=2) if r["record_id"] == row["record_id"] and r["認列碼"]]
+            if len(hits) > 1:
+                raise StoreError(f"「結算資料」的認列碼 {table[hits[0] - 2]['認列碼']} 有重複的 record_id,請先到 Google Sheet 修正。未做任何變更")
+            values = [row[c] for c in header]  # 依分頁目前的欄位順序
+            if hits:
+                targets[hits[0]] = values
+            else:
+                added.append(values)
+        if targets:
+            self._replace(SETTLE, targets)
+        if added:
+            self._append(SETTLE, added)
+        saved = self.settlements()
+        if any([r for r in saved if r["record_id"] == row["record_id"]] != [row] for row in rows):
+            raise StoreError("寫入後複查不一致,請到 Google Sheet 確認「結算資料」")
+
+    def categories(self):
+        return [r for r in self._table(CATEGORY) if r["中分類"]]
+
     def aliases(self):
         return self._table(DICT)
 
@@ -95,9 +138,11 @@ class _Base:
 class LocalStore(_Base):
     def __init__(self, path):
         self.path = Path(path)
-        if not self.path.exists():
-            data = {tab: [header] for tab, header in HEADERS.items()}
-            data[DICT] += [s + ["system", ""] for s in SEED]
+        data = self._load() if self.path.exists() else {}
+        missing = [tab for tab in HEADERS if tab not in data]  # 舊檔案可能沒有後來增加的分頁
+        for tab in missing:
+            data[tab] = [HEADERS[tab]] + {DICT: [s + ["system", ""] for s in SEED], CATEGORY: SEED_CATEGORIES}.get(tab, [])
+        if missing:
             write_json(self.path, data)
 
     def _load(self):

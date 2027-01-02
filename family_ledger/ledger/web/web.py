@@ -72,7 +72,11 @@ def make_app(cfg, auth, ledger):
                 return {"user": user.id, "idle_seconds": cfg.idle_seconds, "backend": cfg.backend,
                         "units": validate_fields.UNITS, "claimants": validate_fields.CLAIMANTS,
                         "all_accounts": validate_fields.ACCOUNTS, "common_items": validate_fields.COMMON_ITEMS,
-                        "scopes": {action: sorted(user.scope(action)) for action in ACTIONS}}
+                        "scopes": {action: sorted(user.scope(action)) for action in ACTIONS},
+                        "approve": sorted(user.scope("mod") & user.scope("del"))}
+            if parts == ["approvals"]:
+                query = parse_qs(env.get("QUERY_STRING", ""))
+                return ledger.approvals(user, query.get("state", ["pending"])[0], *(query.get(name, [""])[0] for name in ("q", "start", "end", "month", "account")))
             if parts == ["drafts"]:
                 return {"drafts": ledger.drafts(user)}
             if parts == ["stores"]:
@@ -87,6 +91,10 @@ def make_app(cfg, auth, ledger):
         elif method == "POST":
             if parts == ["drafts"]:
                 return ledger.save_draft(user, body)
+            if parts == ["approvals"]:
+                return ledger.commit_approvals(user, text("decision"), body.get("items"), body.get("month"), body.get("codes"), body.get("suggested"))
+            if parts == ["approvals", "options"]:
+                return ledger.settle_options(user, body.get("ids"), text("month"))
             if parts == ["speech"]:
                 return {"entries": ledger.parse_speech(user, text("part"), text("text"))}
             if parts == ["stores"]:
