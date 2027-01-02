@@ -7,16 +7,17 @@ import os
 from datetime import date, timedelta
 from pathlib import Path
 
-from ..rules.validate_fields import COLUMNS, INT_FIELDS
+from ..rules.validate_fields import APPROVAL_FIELDS, COLUMNS, INT_FIELDS
 
 # 第二份 Google Sheet(記帳資料,.env 的 SHEET_ID_LEDGER_RAW)的分頁名稱
-MAIN, DICT, LOG = "正式資料", "店名字典", "異動紀錄"
+MAIN, DICT, LOG = "申報資料", "店名字典", "異動紀錄"  # 「結算資料」「中分類」由人工維護,程式不讀寫
 # 各分頁第一列的標題。讀取時必須完全相符(含順序),否則停止作業
 HEADERS = {
     MAIN: COLUMNS,  # 記帳明細;欄位定義在 rules/validate_fields.py
     DICT: ["別名", "標準店名", "建檔人員", "建檔時戳"],  # 輸入的店名對應到標準店名
     LOG: ["時戳", "人員", "動作", "record_id", "修改前", "修改後"],  # 每次修改、刪除的紀錄
 }
+WRITTEN = COLUMNS[:-len(APPROVAL_FIELDS)]  # 程式寫入的欄位。不碰核定欄位,人工填的內容、格式才不會被改掉
 SEED = [["小七", "小七"], ["7-ELEVEN", "小七"], ["7-11", "小七"], ["統一超商", "小七"],
         ["全聯", "全聯"], ["全聯福利中心", "全聯"], ["PX Mart", "全聯"]]
 
@@ -65,16 +66,16 @@ class _Base:
         return [r for r in self._table(MAIN) if r["record_id"]]
 
     def append_records(self, rows):
-        self._append(MAIN, [[r[c] for c in COLUMNS] for r in rows])
+        self._append(MAIN, [[r[c] for c in WRITTEN] for r in rows])
 
     def replace_records(self, rows):
-        """一次請求取代全部列,不會只寫到一半。"""
+        """一次請求取代全部列的 WRITTEN 欄位,不會只寫到一半。"""
         table, targets = self._table(MAIN), {}
         for row in rows:
             hits = [i for i, r in enumerate(table, start=2) if r["record_id"] == row["record_id"]]
             if len(hits) != 1:
                 raise StoreError("找不到唯一對應的那筆資料,未做任何變更")
-            targets[hits[0]] = [row[c] for c in COLUMNS]
+            targets[hits[0]] = [row[c] for c in WRITTEN]
         self._replace(MAIN, targets)
         saved = self.records()
         if any([r for r in saved if r["record_id"] == row["record_id"]] != [row] for row in rows):
@@ -112,7 +113,7 @@ class LocalStore(_Base):
     def _replace(self, tab, rows):
         data = self._load()
         for number, row in rows.items():
-            data[tab][number - 1] = row
+            data[tab][number - 1][:len(row)] = row
         write_json(self.path, data)
 
 

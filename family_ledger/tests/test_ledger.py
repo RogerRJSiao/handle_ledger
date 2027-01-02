@@ -12,7 +12,7 @@ from unittest import mock
 from ledger.users.auth import MAX_PUBLIC_FAILURES, Auth
 from ledger.config import Config, load_config
 from ledger.rules.parse_speech import CLAIMANT_SPOKEN, number, parse_header, parse_lines
-from ledger.rules.validate_fields import ACCOUNTS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
+from ledger.rules.validate_fields import ACCOUNTS, APPROVAL_FIELDS, CHANGE_DAYS, CLAIMANTS, COLUMNS, COMMON_ITEMS, PINNED_STORES, check_header, check_line, store_name_error
 from ledger.records.process_records import AppError, Ledger
 from ledger.storage.access_sheets import LOG,MAIN, GoogleStore, LocalStore, StoreError
 from ledger.users.verify_users import (ALL, USER_COLUMNS, Directory, User, csv_source, google_source, hash_password, open_users, parse_users,
@@ -65,7 +65,9 @@ class FakeSheet:
     def update(self, values, range_name, value_input_option):
         assert value_input_option == "RAW"
         start = int(range_name[1:]) - 1
-        self.rows[start:start + len(values)] = [list(v) for v in values]
+        for row, v in enumerate(values, start):  # 只覆寫有給的欄位,和 Google 相同
+            self.rows += [[] for _ in range(row + 1 - len(self.rows))]
+            self.rows[row][:len(v)] = v
 
     def batch_update(self, data, value_input_option):
         for part in data:
@@ -639,6 +641,18 @@ class GoogleLedgerTest(LedgerTests, unittest.TestCase):
         self.store.book.worksheet(MAIN).rows[0][2] = "商店"
         with self.assertRaises(StoreError):
             self.ledger.preview_draft(full("tester"), self.save())
+
+    def test_approval_columns_are_never_written(self):
+        self.assertEqual(COLUMNS[-3:], APPROVAL_FIELDS)
+        self.add()
+        rows = self.store.book.worksheet(MAIN).rows
+        self.assertEqual(len(rows[1]), len(COLUMNS) - 3)
+        approval = ["已核定", "brown", 46389.5]  # 人工輸入的時間,Google 回傳數字
+        rows[1] += approval
+        for action, fields in (("update", self.fields(amount="200")), ("delete", {})):
+            self.change(self.ledger.search(full("tester"))["rows"][0], action, fields)
+            self.assertEqual(rows[1][-3:], approval)
+        self.assertEqual([rows[1][COLUMNS.index(c)] for c in ("金額", "狀態")], [200, "deleted"])
 
     def test_hand_typed_date_serial(self):
         self.add()
